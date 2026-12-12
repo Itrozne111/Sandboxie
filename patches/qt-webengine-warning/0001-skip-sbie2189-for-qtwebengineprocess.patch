@@ -1,0 +1,69 @@
+diff --git a/Sandboxie/core/dll/proc.c b/Sandboxie/core/dll/proc.c
+index d4e33a90..d8f6cece 100644
+--- a/Sandboxie/core/dll/proc.c
++++ b/Sandboxie/core/dll/proc.c
+@@ -1032,6 +1032,55 @@ BOOLEAN Proc_IsLikelyElectronProcess(const WCHAR *cmd)
+     return score >= 2;
+ }
+ 
++
++//---------------------------------------------------------------------------
++// Proc_IsQtWebEngineHelper
++//---------------------------------------------------------------------------
++
++
++BOOLEAN Proc_IsQtWebEngineHelper(const WCHAR *lpApplicationName)
++{
++    //
++    // Qt WebEngine hosts Chromium inside the application's own exe, which is not
++    // a Chrome type image by design, and starts QtWebEngineProcess.exe from the
++    // folder of its Qt WebEngine core dll.  Only that pair is not worth SBIE2189:
++    // the child must have that name and sit in the folder of a Qt WebEngine core
++    // dll this process has loaded.  Anything else, including a failed lookup,
++    // keeps the warning.
++    //
++
++    static const WCHAR *CoreDlls[] = {
++        L"Qt6WebEngineCore.dll", L"Qt6WebEngineCored.dll",
++        L"Qt5WebEngineCore.dll", L"Qt5WebEngineCored.dll",
++        NULL
++    };
++    const WCHAR *name = wcsrchr(lpApplicationName, L'\\');
++    WCHAR path[MAX_PATH];
++    const WCHAR *dll_name;
++    HMODULE module;
++    ULONG dir_len, len, i;
++
++    if (!name || _wcsicmp(name + 1, L"QtWebEngineProcess.exe") != 0)
++        return FALSE;
++    dir_len = (ULONG)(name - lpApplicationName + 1);    // up to and with the backslash
++
++    for (i = 0; CoreDlls[i]; i++) {
++
++        module = GetModuleHandle(CoreDlls[i]);
++        if (!module)
++            continue;
++        len = GetModuleFileName(module, path, MAX_PATH);
++        if (len == 0 || len >= MAX_PATH)
++            continue;
++        dll_name = wcsrchr(path, L'\\');
++        if (dll_name && (ULONG)(dll_name - path + 1) == dir_len
++                && _wcsnicmp(path, lpApplicationName, dir_len) == 0)
++            return TRUE;
++    }
++
++    return FALSE;
++}
++
+ //---------------------------------------------------------------------------
+ // Proc_CreateProcessInternalW
+ //---------------------------------------------------------------------------
+@@ -1142,7 +1191,7 @@ _FX BOOL Proc_CreateProcessInternalW(
+             {
+                 WCHAR* name = wcsrchr(lpApplicationName, L'\\');
+ 
+-                if (Proc_IsLikelyElectronProcess(lpCommandLine))
++                if (Proc_IsLikelyElectronProcess(lpCommandLine) && !Proc_IsQtWebEngineHelper(lpApplicationName))
+                 {
+                     const WCHAR* strings[] = { (name && *name) ? name + 1 : L"unnamed", lpApplicationName, NULL };
+                     SbieApi_LogMsgExt(-1, 2189, strings);

@@ -1,0 +1,2 @@
+# patch files are applied byte for byte (git apply): no line-ending conversion on checkout
+*.patch -text

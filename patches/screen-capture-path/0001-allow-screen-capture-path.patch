@@ -1,0 +1,124 @@
+diff --git a/Sandboxie/core/dll/gdi.c b/Sandboxie/core/dll/gdi.c
+index fe72ff8..30b58e9 100644
+--- a/Sandboxie/core/dll/gdi.c
++++ b/Sandboxie/core/dll/gdi.c
+@@ -916,7 +916,7 @@ _FX BOOLEAN Gdi_Full_Init_impl(HMODULE module, BOOLEAN full)
+ 
+ 	InitializeCriticalSection(&Gdi_CritSec);
+ 
+-    Gui_UseBlockCapture = SbieApi_QueryConfBool(NULL, L"BlockScreenCapture", FALSE);
++    Gui_UseBlockCapture = Gui_IsBlockCaptureEnabled();
+     if (Gui_UseBlockCapture)
+         Gdi_InitDCCache();
+ 
+diff --git a/Sandboxie/core/dll/gui.c b/Sandboxie/core/dll/gui.c
+index 6a2eca7..994a502 100644
+--- a/Sandboxie/core/dll/gui.c
++++ b/Sandboxie/core/dll/gui.c
+@@ -376,7 +376,7 @@ _FX BOOLEAN Gui_Init(HMODULE module)
+ 
+     Gui_UseProtectScreen = SbieApi_QueryConfBool(NULL, L"CoverBoxedWindows", FALSE);
+ 
+-    Gui_UseBlockCapture = SbieApi_QueryConfBool(NULL, L"BlockScreenCapture", FALSE);
++    Gui_UseBlockCapture = Gui_IsBlockCaptureEnabled();
+     if (Gui_UseBlockCapture)
+         Gdi_InitDCCache();
+ 
+diff --git a/Sandboxie/core/dll/gui_p.h b/Sandboxie/core/dll/gui_p.h
+index e7b7556..e2138e1 100644
+--- a/Sandboxie/core/dll/gui_p.h
++++ b/Sandboxie/core/dll/gui_p.h
+@@ -517,6 +517,8 @@ extern BOOLEAN Gui_OpenAllWinClasses;   // not running in a restricted job
+ extern BOOLEAN Gui_UseProtectScreen;
+ extern BOOLEAN Gui_UseBlockCapture;
+ 
++BOOLEAN Gui_IsBlockCaptureEnabled(void);
++
+ extern BOOLEAN Gui_BlockInterferenceControl;
+ extern BOOLEAN Gui_DontAllowCoverTaskbar;
+ 
+diff --git a/Sandboxie/core/dll/guiclass.c b/Sandboxie/core/dll/guiclass.c
+index 13b068e..1449f23 100644
+--- a/Sandboxie/core/dll/guiclass.c
++++ b/Sandboxie/core/dll/guiclass.c
+@@ -109,6 +109,57 @@ BOOLEAN Gui_UseProtectScreen = FALSE;
+ BOOLEAN Gui_UseBlockCapture = FALSE;
+ 
+ 
++//---------------------------------------------------------------------------
++// Gui_IsBlockCaptureEnabled
++//---------------------------------------------------------------------------
++
++
++_FX BOOLEAN Gui_IsBlockCaptureEnabled(void)
++{
++    RTL_USER_PROCESS_PARAMETERS *ProcessParms;
++    WCHAR *ImagePath;
++    ULONG ImagePathLen;
++    BOOLEAN allowed = FALSE;
++
++    if (! SbieApi_QueryConfBool(NULL, L"BlockScreenCapture", FALSE))
++        return FALSE;
++
++    //
++    // AllowScreenCapturePath exempts programs from BlockScreenCapture by
++    // their full image path (wildcards allowed):
++    //     AllowScreenCapturePath=<path>            applies to every program
++    //     AllowScreenCapturePath=<program>,<path>  applies to that program only
++    //
++
++    ProcessParms = Proc_GetRtlUserProcessParameters();
++    if (ProcessParms && ProcessParms->ImagePathName.Buffer &&
++                                        ProcessParms->ImagePathName.Length) {
++
++        ImagePathLen = ProcessParms->ImagePathName.Length / sizeof(WCHAR);
++
++        //
++        // ImagePathName is not guaranteed to be null terminated, and a
++        // failure to copy it leaves the capture blocked
++        //
++
++        ImagePath = Dll_AllocTemp((ImagePathLen + 1) * sizeof(WCHAR));
++        if (ImagePath) {
++
++            memcpy(ImagePath, ProcessParms->ImagePathName.Buffer,
++                   ImagePathLen * sizeof(WCHAR));
++            ImagePath[ImagePathLen] = L'\0';
++
++            allowed = SbieDll_CheckPatternInList(
++                ImagePath, ImagePathLen, NULL, L"AllowScreenCapturePath");
++
++            Dll_Free(ImagePath);
++        }
++    }
++
++    return ! allowed;
++}
++
++
+ //---------------------------------------------------------------------------
+ // Gui_InitClass
+ //---------------------------------------------------------------------------
+diff --git a/Sandboxie/install/SbieSettings.ini b/Sandboxie/install/SbieSettings.ini
+index ab41bdd..278f514 100644
+--- a/Sandboxie/install/SbieSettings.ini
++++ b/Sandboxie/install/SbieSettings.ini
+@@ -1230,6 +1230,18 @@ Requirements=
+ Syntax=[sn]=[bN]
+ Description=[color#F54E4E][EXPERIMENTAL][/color] Restricts hooked screen-capture APIs from capturing the desktop\nor windows outside the same sandbox. Same-sandbox window capture remains\nallowed.\n[b]Note[/b]: May cause UI glitches.
+ 
++[AllowScreenCapturePath]
++AddedVersion=1.19.1
++RemovedVersion=
++ReAddedVersion=
++RenamedVersion=
++SupersededBy=
++Category=Rx
++Context=
++Requirements=BlockScreenCapture
++Syntax=[sn]=[program,]path
++Description=[color#F54E4E][DANGEROUS][/color] Programs whose full image path matches are not restricted by [b]BlockScreenCapture[/b], so they can capture the desktop and windows outside the sandbox.\nThe path may contain wildcards; with a program name in front, only that program is exempt.
++
+ 
+ [BlockSoftwareUpdaters]
+ AddedVersion=0.5.5

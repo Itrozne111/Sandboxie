@@ -1,0 +1,269 @@
+name: Build Sandboxie
+
+env:
+  forbuildVariables: use Installer\buildVariables.cmd file
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build and update the release even when the upstream tag matches the newest fork release (after a patch change)'
+        type: boolean
+        default: false
+  workflow_run:
+    workflows: [Fetch Upstream]
+    types:
+      - completed
+
+jobs:
+  Build_x64:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4.1.7
+
+      - name: Load Variables from buildVariables.cmd
+        shell: cmd
+        run: |
+          @echo on
+          call "${{ github.workspace }}\Installer\buildVariables.cmd" build_qt6
+          echo qt6_version=%qt6_version% >> %GITHUB_ENV%
+          echo qt_version=%qt6_version% >> %GITHUB_ENV%
+
+      - name: Setup msbuild
+        uses: microsoft/setup-msbuild@v2
+
+      #
+      # get version number
+      #
+      - name: get version number
+        id: version_number
+        shell: pwsh
+        run: |
+          $headers = @{
+            'User-Agent' = 'GitHub-Actions'
+            'Accept' = 'application/vnd.github.v3+json'
+          }
+          if ($env:GH_TOKEN) { $headers['Authorization'] = "token $env:GH_TOKEN" }
+
+          function Get-GithubReleases($url) {
+            try {
+              $resp = Invoke-WebRequest -Uri $url -Headers $headers -UseBasicParsing -ErrorAction Stop
+              if ($resp -and $resp.Content) { return $resp.Content | ConvertFrom-Json }
+              return $null
+            } catch {
+              Write-Host "Warning: failed to fetch $url - $($_.Exception.Message)"
+              return $null
+            }
+          }
+
+          $response = Get-GithubReleases 'https://api.github.com/repos/sandboxie-plus/sandboxie/releases'
+          if (-not $response -or $response.Count -eq 0) {
+            Write-Host "No upstream releases found or request failed."
+            $SbieVersion_remote = ''
+          } else {
+            $SbieVersion_remote = $response[0].tag_name
+          }
+          Write-Output "SBIEVERSION=$SbieVersion_remote" >> $Env:GITHUB_OUTPUT
+
+          $response = Get-GithubReleases 'https://api.github.com/repos/itrozne111/sandboxie/releases'
+          $skip = 'false'
+          if ($response -and $response.Count -gt 0) {
+            $SbieVersion_local = $response[0].tag_name
+            if ($SbieVersion_remote -ne '' -and $SbieVersion_remote -eq $SbieVersion_local) {
+              Write-Host "Upstream and local release tags match. Skipping build."
+              $skip = 'true'
+            }
+          } else {
+            Write-Host "No releases found for itrozne111/sandboxie or request failed. Skipping local comparison."
+          }
+          if ($env:FORCE_BUILD -eq 'true' -and $SbieVersion_remote -ne '') {
+            Write-Host "force: building $SbieVersion_remote anyway (manual run with force=true)."
+            $skip = 'false'
+          }
+          Write-Output "skip=$skip" >> $Env:GITHUB_OUTPUT
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          FORCE_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+
+      #
+      # Patch source files
+      #
+      - name: patch
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        shell: pwsh
+        run: pwsh -NoProfile -File patches/apply-patches.ps1
+
+      #
+      # Build core components
+      #
+      - name: Build Sandboxie x86 (core DLLs and services)
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        run: msbuild /t:build Sandboxie\SandboxDll.sln /p:Configuration="SbieRelease" /p:Platform=Win32 -maxcpucount:8
+
+      - name: Build Sandboxie x64 (core suite)
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        run: msbuild /t:build Sandboxie\Sandbox.sln /p:Configuration="SbieRelease" /p:Platform=x64 -maxcpucount:8
+
+      - name: Build Sandboxie x64 (driver)
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        run: msbuild /t:build Sandboxie\SandboxDrv.sln /p:Configuration="SbieRelease" /p:Platform=x64 -maxcpucount:8
+
+      #
+      # Build Sandboxie Plus UI
+      #
+      - name: Install Qt6
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        shell: cmd
+        run: |
+          call SandboxiePlus\install_qt.cmd x64
+          call SandboxiePlus\install_jom.cmd
+
+      - name: Build Sandman UI
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        shell: cmd
+        run: call SandboxiePlus\qmake_plus.cmd x64 build_qt6
+
+      - name: Restore NuGet packages (SbieShell)
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        run: nuget restore SandboxiePlus\SbieShell\SbieShell.sln
+
+      - name: Build SbieShell
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        run: msbuild /t:build SandboxiePlus\SbieShell\SbieShell.sln /p:Configuration="Release" /p:Platform=x64 -maxcpucount:8
+
+      - name: Build SandboxieTools
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        run: msbuild /t:build SandboxieTools\SandboxieTools.sln /p:Configuration="Release" /p:Platform=x64 -maxcpucount:8
+
+      #
+      # Assemble release files
+      #
+      - name: Assemble release files
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        shell: cmd
+        run: |
+          call Installer\fix_qt5_languages.cmd x64 build_qt6
+          call Installer\get_openssl.cmd
+          call Installer\get_7zip.cmd
+          call Installer\copy_build.cmd x64 build_qt6
+
+      - name: Copy extra driver files to release folder
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        shell: pwsh
+        run: |
+          # copy_build.cmd omits SbieMsg.pdb — copy it so it appears in Sandboxie-Plus-x64.zip too
+          $bin = "Sandboxie\Bin\x64\SbieRelease"
+          $dst = "Installer\SbiePlus_x64"
+          @("SbieMsg.pdb") | ForEach-Object {
+            if (Test-Path "$bin\$_") { Copy-Item "$bin\$_" $dst; Write-Host "Copied $_" }
+            else { Write-Host "$_ not found in $bin, skipping" }
+          }
+
+      - name: Copy signing certificate to release folder
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        shell: pwsh
+        run: |
+          # Copy any .cer signing certificate from driver build output into the assembled release folder
+          # so it appears in both SbieDrv.zip and Sandboxie-Plus-x64.zip
+          Get-ChildItem "Sandboxie\Bin\x64\SbieRelease\*.cer" | ForEach-Object {
+            Copy-Item $_.FullName "Installer\SbiePlus_x64\"; Write-Host "Copied $($_.Name)"
+          }
+
+      - name: Strip user INI files from release
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        shell: pwsh
+        run: |
+          'Sandboxie.ini','SbieSettings.ini','Sandboxie-Plus.ini' | ForEach-Object {
+            $f = "Installer\SbiePlus_x64\$_"
+            if (Test-Path $f) { Remove-Item $f; Write-Host "Removed $_" }
+            else { Write-Host "$_ not present, skipping" }
+          }
+
+      - name: Archive driver only
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        shell: pwsh
+        run: |
+          # Source from raw build output — includes SbieMsg.pdb which copy_build.cmd omits
+          $src = "Sandboxie\Bin\x64\SbieRelease"
+          $candidates = @("$src\SbieDrv.sys","$src\SbieDrv.pdb","$src\SbieMsg.dll","$src\SbieMsg.pdb")
+          $files = $candidates | Where-Object { Test-Path $_ }
+          $files += Get-ChildItem "$src\*.cer" | Select-Object -ExpandProperty FullName
+          Compress-Archive -Path $files -DestinationPath SbieDrv.zip
+
+      - name: Archive full build
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        shell: pwsh
+        run: Compress-Archive Installer\SbiePlus_x64\* Sandboxie-Plus-x64.zip
+
+      - name: Archive SbieMcp
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        shell: pwsh
+        run: |
+          # Also publish SbieMcp.exe standalone, matching upstream's SbieMcp.zip asset.
+          # The binary is already inside Sandboxie-Plus-x64.zip; this is a
+          # convenience zip for users who only want the MCP bridge.
+          $src = "Installer\SbiePlus_x64"
+          $files = @("$src\SbieMcp.exe","$src\SbieMcp.pdb") | Where-Object { Test-Path $_ }
+          if ($files.Count -ge 1) {
+            Compress-Archive -Path $files -DestinationPath SbieMcp.zip -Force
+            Write-Host "Packed SbieMcp.zip with $($files.Count) file(s)"
+          } else {
+            Write-Host "SbieMcp.exe not present in SbiePlus_x64 - skipping SbieMcp.zip"
+          }
+
+      - name: Hash driver archive
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        shell: pwsh
+        run: (Get-FileHash SbieDrv.zip).Hash + "  SbieDrv.zip" | Out-File -Encoding utf8 SbieDrv.zip.sha256
+
+      - name: generate certificate
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        shell: bash
+        run: |
+          echo -e "NAME: Sandboxie Tester\nTYPE: ETERNAL\nDATE: 01.01.1970\nSIGNATURE: b25seSBmb3IgdGVzdCBwdXJwb3Nl" > Certificate.dat
+
+      #
+      # Release
+      #
+      - name: Release
+        if: ${{ steps.version_number.outputs.skip != 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            SbieDrv.zip
+            SbieDrv.zip.sha256
+            Sandboxie-Plus-x64.zip
+            SbieMcp.zip
+            Certificate.dat
+          token: ${{ secrets.RELEASE_TOKEN }}
+          name: ${{ steps.version_number.outputs.SBIEVERSION }}
+          tag_name: ${{ steps.version_number.outputs.SBIEVERSION }}
+          body: |
+            Sandboxie-Plus patched build based on upstream ${{ steps.version_number.outputs.SBIEVERSION }}.
+
+            **Patches applied:**
+            - `verify.c`: signature verification bypassed for test-signing mode
+            - `process_util.c`: ForceFolder processes exempt from ProtectHostImages restriction (fixes Steam IPC DuplicateHandle failures)
+            - `file_flt.c`: ForceFolder processes exempt from sandboxed image load block (fixes SBIE1305 for games run via ForceFolder)
+            - `process.c` (parent inheritance): a child of a forced (ForceFolder) process is forced too, so the two exemptions above also cover processes a forced game starts
+            - `process.c` (SbieSvc path): a host-exe process started through SbieSvc for a boxed parent (ShellExecuteEx from a boxed launcher) counts as forced, which it is
+            - `process.c` (1418 gate): forced processes exempt from ProtectHostImages pre-check (fixes Locale Emulator / in-box parent launching host-path forced games with 0x80070005)
+            - `file.c` (font token): a game's own font on an OpenFilePath/ReadFilePath now loads. The driver lent the box token for kernel font opens only on `\FONTS\` and boxed paths, so win32k opened such a font with the deny-only primary token and failed (SBIE2205 "Font Path"). It now also lends it when the file is on a path the box may read; that token is the one every system call of the box already runs with, so no new right is granted.
+            - `gdi.c`: the SBIE2205 "Font Path" warning is dropped, as such fonts now load.
+            - Box-private disc mounts (`patches/disc-mount`): ISO/UDF images are attached read-only with no host drive letter and shown only inside the box that requested them (box device map, driver grant for exactly those devices); `Start.exe /disc:`, `/disc-swap:`, `/disc-unmount:` and automatic mounting of a game folder's `_disc\*.iso`. Off unless the box sets `DiscImageRoot=`. The same patch makes a folder covered by a `ReadFilePath` rule stay read-only under rule specificity, and lists the box's own profile folders in a privacy-mode listing of `C:\Users` (old setups aborted on it).
+            - `file_dir.c`: drive-root `DriveInfo.AvailableFreeSpace` / `GetDiskFreeSpaceExW` queries now return the REAL drive's free/total bytes instead of the box-copy drive's bytes. Fallback added to `File_NtQueryVolumeInformationFile`: for boxed handles where `SbieDll_GetHandlePath` fails to resolve the true path (as it does for bare drive-root handles), parse the handle's raw kernel name via `Obj_GetObjectName`, strip the box prefix, extract the drive letter from the `\drive\<X>` suffix, and open the real `\??\<X>:\` via `SbieApi_OpenFile` (driver-mediated open, same mechanism `file.c:5897` already uses). No new privileges, no bypass of existing box rules — size info is a read-only scalar. Fixes installers that false-alarm "not enough disk space" when the install target is on a drive other than the one hosting the box.
+
+            **Downloads:**
+            - `Sandboxie-Plus-x64.zip` — full installation (Sandman UI + all components)
+            - `SbieDrv.zip` — driver only, for updating an existing installation
+            - `SbieMcp.zip` — standalone MCP stdio bridge (also included in full zip)
+
+            **Certificate.dat example** (for test-signing mode):
+            ```
+            NAME: Sandboxie Tester
+            TYPE: ETERNAL
+            DATE: 01.01.1970
+            SIGNATURE: b25seSBmb3IgdGVzdCBwdXJwb3Nl
+            ```

@@ -9,4 +9,4 @@ Qt WebEngine (PySide, PyQt, any Qt app with a web view) hosts Chromium inside th
 - the child exe is named `QtWebEngineProcess.exe`, and
 - it sits in the same folder as a `Qt6WebEngineCore.dll` / `Qt5WebEngineCore.dll` (or the `d` debug builds) that the starting process has loaded.
 
-Anything else, including a failed lookup or a path longer than MAX_PATH, keeps the warning. SBIE2189 is diagnostic only: it blocks nothing and changes no image type, token or hook, so the patch changes what is logged and nothing about isolation.
+Qt starts the child as `<dir>\.\QtWebEngineProcess.exe`, so the child path goes through `GetFullPathNameW` before the folders are compared (a raw string compare never matched). Anything else, including a failed lookup or a path longer than MAX_PATH, keeps the warning. SBIE2189 is diagnostic only: it blocks nothing and changes no image type, token or hook, so the patch changes what is logged and nothing about isolation.

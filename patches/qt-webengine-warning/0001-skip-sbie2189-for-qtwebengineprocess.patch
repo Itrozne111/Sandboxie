@@ -1,8 +1,8 @@
 diff --git a/Sandboxie/core/dll/proc.c b/Sandboxie/core/dll/proc.c
-index d4e33a90..d8f6cece 100644
+index d4e33a90..38d8c3bf 100644
 --- a/Sandboxie/core/dll/proc.c
 +++ b/Sandboxie/core/dll/proc.c
-@@ -1032,6 +1032,55 @@ BOOLEAN Proc_IsLikelyElectronProcess(const WCHAR *cmd)
+@@ -1032,6 +1032,61 @@ BOOLEAN Proc_IsLikelyElectronProcess(const WCHAR *cmd)
      return score >= 2;
  }
  
@@ -20,7 +20,8 @@ index d4e33a90..d8f6cece 100644
 +    // folder of its Qt WebEngine core dll.  Only that pair is not worth SBIE2189:
 +    // the child must have that name and sit in the folder of a Qt WebEngine core
 +    // dll this process has loaded.  Anything else, including a failed lookup,
-+    // keeps the warning.
++    // keeps the warning.  Qt passes the child as "<dir>\.\QtWebEngineProcess.exe",
++    // so the child path is normalized first.
 +    //
 +
 +    static const WCHAR *CoreDlls[] = {
@@ -28,15 +29,20 @@ index d4e33a90..d8f6cece 100644
 +        L"Qt5WebEngineCore.dll", L"Qt5WebEngineCored.dll",
 +        NULL
 +    };
-+    const WCHAR *name = wcsrchr(lpApplicationName, L'\\');
++    WCHAR full[MAX_PATH];
 +    WCHAR path[MAX_PATH];
++    const WCHAR *name;
 +    const WCHAR *dll_name;
 +    HMODULE module;
 +    ULONG dir_len, len, i;
 +
++    len = GetFullPathNameW(lpApplicationName, MAX_PATH, full, NULL);
++    if (len == 0 || len >= MAX_PATH)
++        return FALSE;
++    name = wcsrchr(full, L'\\');
 +    if (!name || _wcsicmp(name + 1, L"QtWebEngineProcess.exe") != 0)
 +        return FALSE;
-+    dir_len = (ULONG)(name - lpApplicationName + 1);    // up to and with the backslash
++    dir_len = (ULONG)(name - full + 1);     // up to and with the backslash
 +
 +    for (i = 0; CoreDlls[i]; i++) {
 +
@@ -48,7 +54,7 @@ index d4e33a90..d8f6cece 100644
 +            continue;
 +        dll_name = wcsrchr(path, L'\\');
 +        if (dll_name && (ULONG)(dll_name - path + 1) == dir_len
-+                && _wcsnicmp(path, lpApplicationName, dir_len) == 0)
++                && _wcsnicmp(path, full, dir_len) == 0)
 +            return TRUE;
 +    }
 +
@@ -58,7 +64,7 @@ index d4e33a90..d8f6cece 100644
  //---------------------------------------------------------------------------
  // Proc_CreateProcessInternalW
  //---------------------------------------------------------------------------
-@@ -1142,7 +1191,7 @@ _FX BOOL Proc_CreateProcessInternalW(
+@@ -1142,7 +1197,7 @@ _FX BOOL Proc_CreateProcessInternalW(
              {
                  WCHAR* name = wcsrchr(lpApplicationName, L'\\');
  

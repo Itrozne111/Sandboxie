@@ -1,0 +1,3521 @@
+diff --git a/Sandboxie/apps/start/start.cpp b/Sandboxie/apps/start/start.cpp
+index 53b167b5..f6560559 100644
+--- a/Sandboxie/apps/start/start.cpp
++++ b/Sandboxie/apps/start/start.cpp
+@@ -26,6 +26,7 @@
+ #include "core/dll/sbiedll.h"
+ #include "common/defines.h"
+ #include "core/svc/SbieIniWire.h"
++#include "core/svc/DiscWire.h"
+ #include "common/my_version.h"
+ #include "msgs/msgs.h"
+ #include "core/drv/api_defs.h"
+@@ -422,6 +423,143 @@ PWSTR Eat_String(PWSTR str)
+ }
+ 
+ 
++//---------------------------------------------------------------------------
++// fork: box-private disc mounts (/disc:, /disc-swap:, /disc-unmount:)
++//---------------------------------------------------------------------------
++
++
++static WCHAR Disc_Letters[DISC_MAX_PER_REQUEST];
++static WCHAR *Disc_Paths[DISC_MAX_PER_REQUEST];
++static ULONG Disc_Count = 0;
++
++
++// "<L>:=<image>" or "*=<image>" at cmd (the image may be quoted);
++// returns the position after it, or NULL when the syntax is wrong
++static WCHAR *Disc_ParseSpec(WCHAR *cmd, WCHAR *letter, WCHAR **path)
++{
++    if (cmd[0] == L'*' && cmd[1] == L'=') {
++        *letter = 0;
++        cmd += 2;
++    } else if (iswalpha(cmd[0]) && cmd[1] == L':' && cmd[2] == L'=') {
++        *letter = (WCHAR)towupper(cmd[0]);
++        cmd += 3;
++    } else
++        return NULL;
++
++    WCHAR *end = Eat_String(cmd);
++    WCHAR *tok_end = end;
++    while (tok_end > cmd && tok_end[-1] == L' ')
++        --tok_end;
++    std::wstring image;
++    for (WCHAR *p = cmd; p < tok_end; ++p) {
++        if (*p != L'\"')
++            image += *p;
++    }
++    if (image.empty())
++        return NULL;
++
++    WCHAR full[MAX_PATH * 2];
++    DWORD n = GetFullPathNameW(image.c_str(), MAX_PATH * 2, full, NULL);
++    if (! n || n >= MAX_PATH * 2)
++        return NULL;
++    *path = _wcsdup(full);
++    return *path ? end : NULL;
++}
++
++
++static BOOL Disc_IsHost(void)
++{
++    if (SbieApi_QueryProcessInfo((HANDLE)(ULONG_PTR)GetCurrentProcessId(), 0)) {
++        Show_Error(L"Disc options work only from outside the sandbox");
++        return FALSE;
++    }
++    return TRUE;
++}
++
++
++static ULONG Disc_SessionId(void)
++{
++    ULONG session = 0;
++    ProcessIdToSessionId(GetCurrentProcessId(), &session);
++    return session;
++}
++
++
++static ULONG Disc_Result(MSG_HEADER *rpl, const WCHAR *what)
++{
++    NTSTATUS status = rpl ? rpl->status : STATUS_SERVER_DISABLED;
++    if (rpl)
++        SbieDll_FreeMem(rpl);
++    if (! NT_SUCCESS(status)) {
++        WCHAR msg[128];
++        swprintf(msg, 128, L"Disc %s failed (status %08X), see the Sandboxie messages", what, status);
++        Show_Error(msg);
++        return EXIT_FAILURE;
++    }
++    return EXIT_SUCCESS;
++}
++
++
++// sends the collected /disc: images for BoxName before the program starts
++static ULONG Disc_MountAll(void)
++{
++    ULONG len = FIELD_OFFSET(DISC_MOUNT_REQ, data), i;
++    for (i = 0; i < Disc_Count; ++i)
++        len += (ULONG)(wcslen(Disc_Paths[i]) + 1) * sizeof(WCHAR);
++
++    DISC_MOUNT_REQ *req = (DISC_MOUNT_REQ *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, len);
++    if (! req)
++        return EXIT_FAILURE;
++    req->h.length = len;
++    req->h.msgid = MSGID_DISC_MOUNT;
++    wcscpy(req->boxname, BoxName);
++    req->session_id = Disc_SessionId();
++    req->flags = DISC_FLAG_HOST_REQUEST;
++    req->count = Disc_Count;
++    WCHAR *ptr = req->data;
++    for (i = 0; i < Disc_Count; ++i) {
++        req->letters[i] = Disc_Letters[i];
++        req->path_ofs[i] = (ULONG)((UCHAR *)ptr - (UCHAR *)req);
++        wcscpy(ptr, Disc_Paths[i]);
++        ptr += wcslen(ptr) + 1;
++    }
++    MSG_HEADER *rpl = SbieDll_CallServer(&req->h);
++    HeapFree(GetProcessHeap(), 0, req);
++    return Disc_Result(rpl, L"mount");
++}
++
++
++static ULONG Disc_Swap(WCHAR letter, const WCHAR *path)
++{
++    ULONG len = FIELD_OFFSET(DISC_SWAP_REQ, path) + (ULONG)(wcslen(path) + 1) * sizeof(WCHAR);
++    DISC_SWAP_REQ *req = (DISC_SWAP_REQ *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, len);
++    if (! req)
++        return EXIT_FAILURE;
++    req->h.length = len;
++    req->h.msgid = MSGID_DISC_SWAP;
++    wcscpy(req->boxname, BoxName);
++    req->session_id = Disc_SessionId();
++    req->letter = letter;
++    wcscpy(req->path, path);
++    MSG_HEADER *rpl = SbieDll_CallServer(&req->h);
++    HeapFree(GetProcessHeap(), 0, req);
++    return Disc_Result(rpl, L"swap");
++}
++
++
++static ULONG Disc_Unmount(WCHAR letter)
++{
++    DISC_UNMOUNT_REQ req;
++    memzero(&req, sizeof(req));
++    req.h.length = sizeof(req);
++    req.h.msgid = MSGID_DISC_UNMOUNT;
++    wcscpy(req.boxname, BoxName);
++    req.session_id = Disc_SessionId();
++    req.letter = letter;
++    return Disc_Result(SbieDll_CallServer(&req.h), L"unmount");
++}
++
++
+ //---------------------------------------------------------------------------
+ // Parse_Command_Line
+ //---------------------------------------------------------------------------
+@@ -640,6 +778,53 @@ BOOL Parse_Command_Line(void)
+         // Command line switch /unmount, /unmount_all
+         //
+ 
++        //
++        // fork: /disc-unmount:<L>: or /disc-unmount:*, /disc-swap:<L>:=<image>, /disc:<L>:=<image>
++        //
++
++        } else if (_wcsnicmp(cmd, L"disc-unmount:", 13) == 0) {
++
++            cmd += 13;
++            WCHAR letter;
++            if (cmd[0] == L'*')
++                letter = 0;
++            else if (iswalpha(cmd[0]) && cmd[1] == L':')
++                letter = (WCHAR)towupper(cmd[0]);
++            else {
++                Show_Error(SbieDll_FormatMessage1(MSG_3202, cmd));
++                return FALSE;
++            }
++            if (! Disc_IsHost())
++                return die(EXIT_FAILURE);
++            Validate_Box_Name();
++            return die(Disc_Unmount(letter));
++
++        } else if (_wcsnicmp(cmd, L"disc-swap:", 10) == 0) {
++
++            WCHAR letter, *path;
++            if (! Disc_ParseSpec(cmd + 10, &letter, &path) || ! letter) {
++                Show_Error(SbieDll_FormatMessage1(MSG_3202, cmd));
++                return FALSE;
++            }
++            if (! Disc_IsHost())
++                return die(EXIT_FAILURE);
++            Validate_Box_Name();
++            return die(Disc_Swap(letter, path));
++
++        } else if (_wcsnicmp(cmd, L"disc:", 5) == 0) {
++
++            WCHAR *next = (Disc_Count < DISC_MAX_PER_REQUEST)
++                ? Disc_ParseSpec(cmd + 5, &Disc_Letters[Disc_Count], &Disc_Paths[Disc_Count]) : NULL;
++            if (! next) {
++                Show_Error(SbieDll_FormatMessage1(MSG_3202, cmd));
++                return FALSE;
++            }
++            // a boxed Start.exe cannot mount: the host names the box
++            if (! Disc_IsHost())
++                return die(EXIT_FAILURE);
++            ++Disc_Count;
++            cmd = next;
++
+         } else if (_wcsnicmp(cmd, L"unmount_all", 11) == 0) {
+ 
+             Terminate_All_Processes(TRUE);
+@@ -2864,6 +3049,12 @@ int __stdcall WinMainCRTStartup(
+                 return die(Program_Start());
+         }
+ 
++        // fork: mount the /disc: images for the box before the program starts
++        if (Disc_Count) {
++            if (BoxName[0] == L'-' || Disc_MountAll() != EXIT_SUCCESS)
++                return die(EXIT_FAILURE);
++        }
++
+         return die(RestartInSandbox());
+     }
+ 
+diff --git a/Sandboxie/common/pattern.c b/Sandboxie/common/pattern.c
+index d2c627d7..8c4afa04 100644
+--- a/Sandboxie/common/pattern.c
++++ b/Sandboxie/common/pattern.c
+@@ -771,3 +771,30 @@ _FX BOOLEAN Pattern_MatchPathListEx(WCHAR *path_lwr, ULONG path_len, LIST *list,
+     }
+     return FALSE;
+ }
++
++
++//---------------------------------------------------------------------------
++// Pattern_ReadCoversFolder
++//---------------------------------------------------------------------------
++
++
++_FX BOOLEAN Pattern_ReadCoversFolder(WCHAR *path_lwr, ULONG path_len, LIST *read_list, ULONG level, int match_len, ULONG flags)
++{
++    //
++    // fork: with rule specificity, ReadFilePath=X\* matches the folder X itself only as an auxiliary
++    // match, and any primary match (OpenFilePath=parent\*, however short) overrules it, so X stayed
++    // writable: a box could rename or replace the folder whose contents it may not change.  callers
++    // keep such a folder read-only when the read rule is the more specific one
++    //
++
++    ULONG r_level = level;      // the read rule must apply to the process at least as directly
++    ULONG r_flags = 0;
++    USHORT r_wildc = (USHORT)-1;
++    int r_len;
++
++    if (! read_list || ! path_len || (flags & MATCH_FLAG_EXACT))
++        return FALSE;
++
++    r_len = Pattern_MatchPathList(path_lwr, path_len, read_list, &r_level, &r_flags, &r_wildc, NULL);
++    return (r_len > match_len) && (r_flags & MATCH_FLAG_AUX) != 0;
++}
+diff --git a/Sandboxie/common/pattern.h b/Sandboxie/common/pattern.h
+index 410e7a45..931befd6 100644
+--- a/Sandboxie/common/pattern.h
++++ b/Sandboxie/common/pattern.h
+@@ -109,6 +109,15 @@ int Pattern_MatchPathList(
+ BOOLEAN Pattern_MatchPathListEx(
+     WCHAR* path_lwr, ULONG path_len, LIST* list, ULONG* plevel, int* pmatch_len, ULONG* pflags, USHORT* pwildc, const WCHAR** patsrc);
+ 
++//
++// Pattern_ReadCoversFolder:  (fork) TRUE when a rule of read_list covers path as a folder -- a pattern
++// like X\* that matches X only with a trailing backslash added -- more specifically than the winning
++// rule, whose level, match_len and flags Pattern_MatchPathListEx left; an exact winning rule wins
++//
++
++BOOLEAN Pattern_ReadCoversFolder(
++    WCHAR* path_lwr, ULONG path_len, LIST* read_list, ULONG level, int match_len, ULONG flags);
++
+ //---------------------------------------------------------------------------
+ 
+ 
+diff --git a/Sandboxie/core/dll/SboxDll.vcxproj b/Sandboxie/core/dll/SboxDll.vcxproj
+index eae6f96e..a792d5a0 100644
+--- a/Sandboxie/core/dll/SboxDll.vcxproj
++++ b/Sandboxie/core/dll/SboxDll.vcxproj
+@@ -499,6 +499,7 @@
+     <ClCompile Include="dllmain.c" />
+     <ClCompile Include="dllmem.c" />
+     <ClCompile Include="dllpath.c" />
++    <ClCompile Include="disc.c" />
+     <ClCompile Include="dump.c" />
+     <ClCompile Include="event.c" />
+     <ClCompile Include="file.c" />
+diff --git a/Sandboxie/core/dll/SboxDll.vcxproj.filters b/Sandboxie/core/dll/SboxDll.vcxproj.filters
+index 9e445615..e8c01c7b 100644
+--- a/Sandboxie/core/dll/SboxDll.vcxproj.filters
++++ b/Sandboxie/core/dll/SboxDll.vcxproj.filters
+@@ -6,6 +6,7 @@
+     <ClCompile Include="custom.c" />
+     <ClCompile Include="dllmem.c" />
+     <ClCompile Include="dllpath.c" />
++    <ClCompile Include="disc.c" />
+     <ClCompile Include="includes.c" />
+     <ClCompile Include="lsa.c" />
+     <ClCompile Include="mscoree.c" />
+diff --git a/Sandboxie/core/dll/SboxDll32.def b/Sandboxie/core/dll/SboxDll32.def
+index 11fd89d1..8f0534ab 100644
+--- a/Sandboxie/core/dll/SboxDll32.def
++++ b/Sandboxie/core/dll/SboxDll32.def
+@@ -102,6 +102,7 @@ SbieDll_QueuePutReq=_SbieDll_QueuePutReq@20
+ SbieDll_QueuePutRpl=_SbieDll_QueuePutRpl@16
+ 
+ SbieApi_UpdateConf=_SbieApi_UpdateConf@16
++SbieApi_Disc=_SbieApi_Disc@24
+ SbieDll_UpdateConf=_SbieDll_UpdateConf@20
+ 
+ SbieDll_AssocQueryCommand=_SbieDll_AssocQueryCommand@4
+diff --git a/Sandboxie/core/dll/disc.c b/Sandboxie/core/dll/disc.c
+new file mode 100644
+index 00000000..dca10092
+--- /dev/null
++++ b/Sandboxie/core/dll/disc.c
+@@ -0,0 +1,264 @@
++/*
++ * Copyright 2026 itrozne111 (fork patch: box-private disc mounts)
++ *
++ * This program is free software: you can redistribute it and/or modify
++ *   it under the terms of the GNU General Public License as published by
++ *   the Free Software Foundation, either version 3 of the License, or
++ *   (at your option) any later version.
++ *
++ *   This program is distributed in the hope that it will be useful,
++ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *   GNU General Public License for more details.
++ *
++ *   You should have received a copy of the GNU General Public License
++ *   along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++//---------------------------------------------------------------------------
++// Disc drives of the box
++//
++// SbieSvc keeps one DosDevices directory per box and session that holds the
++// session's drive links plus the box's disc drives.  Every process of the box
++// asks for it at start; a process started from a game folder with _disc\*.iso
++// also asks SbieSvc to mount those images before the program runs.
++//---------------------------------------------------------------------------
++
++
++#include "dll.h"
++#include "core/drv/api_defs.h"
++#include "core/svc/DiscWire.h"
++
++
++static BOOLEAN Disc_IsEnabled(void);
++
++
++//---------------------------------------------------------------------------
++// Disc_IsOwnLetter
++//---------------------------------------------------------------------------
++
++
++_FX BOOLEAN Disc_IsOwnLetter(WCHAR letter)
++{
++    ULONG flags = 0;
++    if (! Disc_IsEnabled())
++        return FALSE;
++    if (! NT_SUCCESS(SbieApi_Disc(DISC_OP_QUERY_LETTER, NULL, 0, letter, NULL, &flags)))
++        return FALSE;
++    return flags != 0;
++}
++
++
++//---------------------------------------------------------------------------
++// Disc_IsEnabled
++//---------------------------------------------------------------------------
++
++
++static BOOLEAN Disc_IsEnabled(void)
++{
++    // the feature is off unless the box names at least one DiscImageRoot
++    static int enabled = -1;
++    if (enabled < 0) {
++        WCHAR buf[MAX_PATH];
++        enabled = NT_SUCCESS(SbieApi_QueryConfAsIs(NULL, L"DiscImageRoot", 0, buf, sizeof(buf) - sizeof(WCHAR))) ? 1 : 0;
++    }
++    return enabled == 1;
++}
++
++
++//---------------------------------------------------------------------------
++// Disc_GetOwnDevice
++//---------------------------------------------------------------------------
++
++
++_FX BOOLEAN Disc_GetOwnDevice(WCHAR letter, WCHAR *device, ULONG device_chars)
++{
++    //
++    // the device of a disc drive of this box, from the driver.  its link
++    // is in the box device map, but a box whose threads run with the box
++    // token resolves \?? in the logon session's DosDevices instead
++    //
++
++    ULONG flags = 0;
++    if (! Disc_IsEnabled())
++        return FALSE;
++    if (! NT_SUCCESS(SbieApi_DiscQueryLetter(letter, device, device_chars, &flags)) || ! flags)
++        return FALSE;
++    if (_wcsnicmp(device, L"\\device\\cdrom", 13) == 0)
++        wmemcpy(device, L"\\Device\\CdRom", 13);
++    return TRUE;
++}
++
++
++//---------------------------------------------------------------------------
++// Disc_InitMap
++//---------------------------------------------------------------------------
++
++
++_FX void Disc_InitMap(void)
++{
++    DISC_ATTACH_MAP_REQ req;
++    MSG_HEADER *rpl;
++
++    if (! Disc_IsEnabled())
++        return;
++
++    //
++    // the map gives GetLogicalDrives and GetDriveType the box's disc
++    // drives.  the drive table needs no refresh: it takes the box's disc
++    // letters from the driver (Disc_GetOwnDevice), and refreshing every
++    // drive would drop links File_InitLinks made once, among them the
++    // System32 -> SysWOW64 link of a 32-bit process
++    //
++
++    req.h.length = sizeof(req);
++    req.h.msgid = MSGID_DISC_ATTACH_MAP;
++    rpl = SbieDll_CallServer(&req.h);
++    if (rpl)
++        Dll_Free(rpl);
++}
++
++
++//---------------------------------------------------------------------------
++// Disc_PathUnderRoot
++//---------------------------------------------------------------------------
++
++
++static BOOLEAN Disc_PathUnderRoot(const WCHAR *path, const WCHAR *root, ULONG *root_len)
++{
++    ULONG len = wcslen(root);
++    while (len && root[len - 1] == L'\\')
++        --len;
++    if (! len || wcslen(path) <= len + 1 || path[len] != L'\\')
++        return FALSE;
++    if (_wcsnicmp(path, root, len) != 0)
++        return FALSE;
++    *root_len = len;
++    return TRUE;
++}
++
++
++//---------------------------------------------------------------------------
++// Disc_InitTriggerA
++//---------------------------------------------------------------------------
++
++
++_FX void Disc_InitTriggerA(void)
++{
++    WCHAR *image, *root, *pattern, *ptr;
++    WCHAR *names[DISC_MAX_PER_REQUEST];
++    ULONG count = 0, i, j, index, root_len = 0, game_len = 0, len;
++    WIN32_FIND_DATAW fd;
++    HANDLE hFind;
++    DISC_MOUNT_REQ *req;
++    MSG_HEADER *rpl;
++    ULONG mask = 0;
++
++    if (! Disc_IsEnabled())
++        return;
++
++    image = Dll_AllocTemp(MAX_PATH * 2 * sizeof(WCHAR));
++    root = Dll_AllocTemp(MAX_PATH * 2 * sizeof(WCHAR));
++    pattern = Dll_AllocTemp(MAX_PATH * 2 * sizeof(WCHAR));
++
++    if (! GetModuleFileNameW(NULL, image, MAX_PATH * 2 - 1))
++        goto done;
++
++    //
++    // the game folder is the first path component below a DiscGameRoot
++    //
++
++    for (index = 0; ; ++index) {
++        // as written (DOS form), to compare with GetModuleFileNameW; expanded values are NT paths
++        if (! NT_SUCCESS(SbieApi_QueryConf(NULL, L"DiscGameRoot", index | CONF_GET_NO_EXPAND, root, (MAX_PATH * 2 - 1) * sizeof(WCHAR))))
++            break;
++        if (Disc_PathUnderRoot(image, root, &root_len)) {
++            WCHAR *slash = wcschr(image + root_len + 1, L'\\');
++            if (slash)
++                game_len = (ULONG)(slash - image);
++            break;
++        }
++    }
++    // the pattern buffer holds as many characters as the image path
++    if (! game_len || game_len + 13 > MAX_PATH * 2)
++        goto done;
++
++    wmemcpy(pattern, image, game_len);
++    wcscpy(pattern + game_len, L"\\_disc\\*.iso");
++
++    hFind = FindFirstFileW(pattern, &fd);
++    if (hFind == INVALID_HANDLE_VALUE)
++        goto done;
++    do {
++        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || count >= DISC_MAX_PER_REQUEST)
++            continue;
++        names[count] = Dll_AllocTemp((wcslen(fd.cFileName) + 1) * sizeof(WCHAR));
++        wcscpy(names[count], fd.cFileName);
++        ++count;
++    } while (FindNextFileW(hFind, &fd));
++    FindClose(hFind);
++    if (! count)
++        goto done;
++
++    // file name order, case-insensitive (same as SbieSvc's letter assignment)
++    for (i = 1; i < count; ++i) {
++        for (j = i; j > 0 && _wcsicmp(names[j - 1], names[j]) > 0; --j) {
++            WCHAR *t = names[j]; names[j] = names[j - 1]; names[j - 1] = t;
++        }
++    }
++
++    //
++    // ask SbieSvc to mount them; it checks the images itself
++    //
++
++    len = FIELD_OFFSET(DISC_MOUNT_REQ, data);
++    for (i = 0; i < count; ++i)
++        len += (game_len + 7 + wcslen(names[i]) + 1) * sizeof(WCHAR);
++
++    req = Dll_AllocTemp(len);
++    ptr = req->data;
++
++    memzero(req, FIELD_OFFSET(DISC_MOUNT_REQ, data));
++    req->h.length = len;
++    req->h.msgid = MSGID_DISC_MOUNT;
++    req->count = count;
++    for (i = 0; i < count; ++i) {
++        req->path_ofs[i] = (ULONG)((UCHAR *)ptr - (UCHAR *)req);
++        wmemcpy(ptr, image, game_len);
++        wcscpy(ptr + game_len, L"\\_disc\\");
++        wcscat(ptr, names[i]);
++        ptr += wcslen(ptr) + 1;
++    }
++
++    rpl = SbieDll_CallServer(&req->h);
++    if (rpl) {
++        if (! NT_SUCCESS(rpl->status))
++            SbieApi_Log(2201, L"Disc mount: %08X", rpl->status);
++        // the letters mounted (also those before a failed image)
++        if (rpl->length >= sizeof(DISC_MOUNT_RPL)) {
++            DISC_MOUNT_RPL *mrpl = (DISC_MOUNT_RPL *)rpl;
++            for (i = 0; i < mrpl->count && i < DISC_MAX_PER_REQUEST; ++i) {
++                WCHAR c = mrpl->letters[i];
++                if (c >= L'a' && c <= L'z')
++                    c -= L'a' - L'A';
++                if (c >= L'A' && c <= L'Z')
++                    mask |= 1 << (c - L'A');
++            }
++        }
++        Dll_Free(rpl);
++    }
++    Dll_Free(req);
++
++    // only the new letters: refreshing every drive drops links made once
++    // (the System32 -> SysWOW64 link of a 32-bit process among them)
++    if (mask)
++        File_DiscRefreshDrives(mask);
++
++    for (i = 0; i < count; ++i)
++        Dll_Free(names[i]);
++
++done:
++    Dll_Free(pattern);
++    Dll_Free(root);
++    Dll_Free(image);
++}
+diff --git a/Sandboxie/core/dll/dll.h b/Sandboxie/core/dll/dll.h
+index 5896891d..8a79bb74 100644
+--- a/Sandboxie/core/dll/dll.h
++++ b/Sandboxie/core/dll/dll.h
+@@ -419,6 +419,15 @@ ULONG SbieDll_MatchPath(WCHAR path_code, const WCHAR *path);
+ 
+ ULONG SbieDll_MatchPath2(WCHAR path_code, const WCHAR *path, BOOLEAN bCheckObjectExists, BOOLEAN bMonitorLog);
+ 
++// fork: box-private disc mounts (disc.c, file_link.c)
++BOOLEAN Disc_IsOwnLetter(WCHAR letter);
++BOOLEAN Disc_GetOwnDevice(WCHAR letter, WCHAR *device, ULONG device_chars);
++WCHAR *File_DiscTranslateImage(const WCHAR *name, ULONG name_len);
++void Disc_InitMap(void);
++void Disc_InitTriggerA(void);
++void File_DiscRefreshDrives(ULONG DriveMask);
++ULONG File_DiscAdjustMatch(const WCHAR *path, ULONG mp_flags);
++
+ void SbieDll_GetReadablePaths(WCHAR path_code, LIST **lists);
+ void SbieDll_ReleaseFilePathLock();
+ 
+diff --git a/Sandboxie/core/dll/dllmain.c b/Sandboxie/core/dll/dllmain.c
+index f6c2b4d8..5a7b82c9 100644
+--- a/Sandboxie/core/dll/dllmain.c
++++ b/Sandboxie/core/dll/dllmain.c
+@@ -496,6 +496,9 @@ _FX void Dll_InitInjected(void)
+     if (ok)
+         ok = File_Init();
+ 
++    if (ok)
++        Disc_InitMap(); // fork: box-private disc mounts, after File_Init applied any inherited device map
++
+     if (ok)
+         ok = Secure_Init();
+ 
+@@ -563,6 +566,12 @@ _FX void Dll_InitExeEntry(void)
+     // finished initializing the process (loading static import DLLs, etc)
+     //
+ 
++    //
++    // fork: mount the game folder's _disc\*.iso before the program runs
++    //
++
++    Disc_InitTriggerA();
++
+     //
+     // hook DefWindowProc on Windows 7, after USER32 has been initialized
+     //
+diff --git a/Sandboxie/core/dll/dllpath.c b/Sandboxie/core/dll/dllpath.c
+index 41563a2c..202dd2aa 100644
+--- a/Sandboxie/core/dll/dllpath.c
++++ b/Sandboxie/core/dll/dllpath.c
+@@ -314,6 +314,10 @@ _FX void SbieDll_ReleaseFilePathLock()
+ //---------------------------------------------------------------------------
+ 
+ 
++#ifdef USE_MATCH_PATH_EX
++static ULONG SbieDll_MatchPathImplEx(BOOLEAN use_rule_specificity, BOOLEAN folder_rule, const WCHAR* path, LIST* normal_list, LIST* open_list, LIST* closed_list, LIST* write_list, LIST* read_list);
++#endif
++
+ _FX ULONG SbieDll_MatchPath2(WCHAR path_code, const WCHAR *path, BOOLEAN bCheckObjectExists, BOOLEAN bMonitorLog)
+ {
+ #ifdef USE_MATCH_PATH_EX
+@@ -447,7 +451,7 @@ _FX ULONG SbieDll_MatchPath2(WCHAR path_code, const WCHAR *path, BOOLEAN bCheckO
+     //BOOLEAN use_privacy_mode = (path_code == L'f' || path_code == L'k') && (Dll_ProcessFlags & SBIE_FLAG_PRIVACY_MODE) != 0;
+ 
+     //mp_flags = SbieDll_MatchPathImpl(use_rule_specificity, use_privacy_mode, path, normal_list, open_list, closed_list, write_list, read_list);
+-    mp_flags = SbieDll_MatchPathImpl(use_rule_specificity, path, normal_list, open_list, closed_list, write_list, read_list);
++    mp_flags = SbieDll_MatchPathImplEx(use_rule_specificity, path_code == L'f', path, normal_list, open_list, closed_list, write_list, read_list);
+ #else
+     mp_flags = SbieDll_MatchPathImpl(path, open_list, closed_list, write_list);
+ #endif
+@@ -455,6 +459,13 @@ _FX ULONG SbieDll_MatchPath2(WCHAR path_code, const WCHAR *path, BOOLEAN bCheckO
+     if (path_code == L'f')
+         LeaveCriticalSection(&Dll_FilePathListCritSec);
+ 
++    // fork: a disc drive of this box (box-private disc mounts); after the path
++    // list lock is released, as the drive table lock is taken before it elsewhere
++    // (monflag MONITOR_PIPE: path code 'p', the drive device itself opened as \\.\X:;
++    // 'p' is turned into 'f' above)
++    if (path_code == L'f' && (monflag == MONITOR_FILE || monflag == MONITOR_PIPE))
++        mp_flags = File_DiscAdjustMatch(path, mp_flags);
++
+     //
+     // make sure that Sandboxie resources marked "always in box"
+     // will not match any OpenIpcPath or ClosedIpcPath settings
+@@ -502,8 +513,16 @@ _FX ULONG SbieDll_MatchPath2(WCHAR path_code, const WCHAR *path, BOOLEAN bCheckO
+ 
+ 
+ #ifdef USE_MATCH_PATH_EX
+-//_FX ULONG SbieDll_MatchPathImpl(BOOLEAN use_rule_specificity, BOOLEAN use_privacy_mode, const WCHAR* path, LIST* normal_list, LIST* open_list, LIST* closed_list, LIST* write_list, LIST* read_list)
+ _FX ULONG SbieDll_MatchPathImpl(BOOLEAN use_rule_specificity, const WCHAR* path, LIST* normal_list, LIST* open_list, LIST* closed_list, LIST* write_list, LIST* read_list)
++{
++    // exported; its callers pass file rules (UserServer)
++    return SbieDll_MatchPathImplEx(use_rule_specificity, TRUE, path, normal_list, open_list, closed_list, write_list, read_list);
++}
++
++//_FX ULONG SbieDll_MatchPathImpl(BOOLEAN use_rule_specificity, BOOLEAN use_privacy_mode, const WCHAR* path, LIST* normal_list, LIST* open_list, LIST* closed_list, LIST* write_list, LIST* read_list)
++// fork: folder_rule -- file paths: a folder whose contents a more specific read rule makes
++// read-only stays read-only itself (the driver does the same, Process_MatchPathEx)
++static ULONG SbieDll_MatchPathImplEx(BOOLEAN use_rule_specificity, BOOLEAN folder_rule, const WCHAR* path, LIST* normal_list, LIST* open_list, LIST* closed_list, LIST* write_list, LIST* read_list)
+ #else
+ _FX ULONG SbieDll_MatchPathImpl(const WCHAR* path, LIST* open_list, LIST* closed_list, LIST* write_list)
+ #endif
+@@ -588,6 +607,10 @@ _FX ULONG SbieDll_MatchPathImpl(const WCHAR* path, LIST* open_list, LIST* closed
+ 
+     if (Pattern_MatchPathListEx(path_lwr, path_len, open_list, &level, &match_len, &flags, &wildc, NULL)) { //patsrc)) {
+         mp_flags = PATH_OPEN_FLAG;
++
++        // fork: see SbieDll_MatchPathImplEx
++        if (folder_rule && Pattern_ReadCoversFolder(path_lwr, path_len, read_list, level, match_len, flags))
++            mp_flags = PATH_READ_FLAG;
+     }
+ 
+ 
+diff --git a/Sandboxie/core/dll/file.c b/Sandboxie/core/dll/file.c
+index e64bc049..b9aca82f 100644
+--- a/Sandboxie/core/dll/file.c
++++ b/Sandboxie/core/dll/file.c
+@@ -3462,6 +3462,17 @@ ReparseLoop:
+                     __leave;
+                 }
+ 
++                //
++                // fork: the device of a disc drive of this box.  open it by
++                // its device path: \??\X: may not reach the box device map
++                //
++
++                if (PATH_IS_OPEN(mp_flags) && _wcsnicmp(TruePath, L"\\Device\\CdRom", 13) == 0) {
++                    RtlInitUnicodeString(&objname, TruePath);
++                    objattrs.SecurityDescriptor = ObjectAttributes->SecurityDescriptor;
++                    ObjectAttributes = &objattrs;
++                }
++
+                 //
+                 // initially try with the caller-specified desired access,
+                 // which will be allowed if our driver is ignoring this
+diff --git a/Sandboxie/core/dll/file_dir.c b/Sandboxie/core/dll/file_dir.c
+index 3a5029bc..e531034e 100644
+--- a/Sandboxie/core/dll/file_dir.c
++++ b/Sandboxie/core/dll/file_dir.c
+@@ -1492,6 +1492,62 @@ _FX NTSTATUS File_MergeDummy(
+         }
+     }
+ 
++    //
++    // fork: the box's own profile folders (the current user's, Public, All Users) are mapped into
++    // the box (user\current, ...) rather than reached through a path rule, so a listing of their
++    // parent built from the rules lacks them.  old setups that check each part of a Start Menu
++    // path by listing its parent then decide C:\Users\<name> is missing, try to create it, get
++    // "already exists" and abort.  list these folders under their direct parent, nothing else
++    //
++
++    {
++        const WCHAR *profiles[3] = { File_CurrentUser, File_PublicUser, File_AllUsers };
++        for (int k = 0; k < 3; k++) {
++
++            const WCHAR *prof = profiles[k];
++            ULONG prof_len = prof ? wcslen(prof) : 0;
++            if (prof_len <= TruePathLen + 1 || _wcsnicmp(prof, TruePath, TruePathLen) != 0
++                    || prof[TruePathLen] != L'\\')
++                continue;
++            const WCHAR *name = prof + TruePathLen + 1;
++            if (wcschr(name, L'\\'))
++                continue;                   // only in the listing of its direct parent
++            ULONG name_len = wcslen(name);
++
++            if (mask) {
++                memcpy(test_buf, name, (name_len + 1) * sizeof(WCHAR));
++                _wcslwr(test_buf);
++                if (!Pattern_Match(mask, test_buf, name_len))
++                    continue;
++            }
++
++            FILE_NETWORK_OPEN_INFORMATION info;
++            if (! NT_SUCCESS(File_QueryFullAttributesDirectoryFile(prof, &info))) {
++                memzero(&info, sizeof(info));
++                info.FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
++            }
++
++            info_ptr->FileNameLength = name_len * sizeof(WCHAR);
++            memcpy(info_ptr->FileName, name, info_ptr->FileNameLength);
++            info_ptr->FileName[name_len] = L'\0';
++            info_ptr->CreationTime = info.CreationTime;
++            info_ptr->LastAccessTime = info.LastAccessTime;
++            info_ptr->LastWriteTime = info.LastWriteTime;
++            info_ptr->ChangeTime = info.ChangeTime;
++            info_ptr->AllocationSize = info.AllocationSize;
++            info_ptr->EndOfFile = info.EndOfFile;
++            info_ptr->FileAttributes = info.FileAttributes;
++            info_ptr->FileId.QuadPart = -1;
++
++            PrevEntry = &info_ptr->NextEntryOffset;
++            info_ptr->NextEntryOffset = sizeof(FILE_ID_BOTH_DIR_INFORMATION) + info_ptr->FileNameLength + sizeof(WCHAR) + 16;
++            ULONG tmp = (info_ptr->NextEntryOffset & 0x07);
++            if (tmp != 0)
++                info_ptr->NextEntryOffset += 0x8 - tmp;
++            info_ptr = (FILE_ID_BOTH_DIR_INFORMATION*)((UCHAR*)info_ptr + info_ptr->NextEntryOffset);
++        }
++    }
++
+     Pool_Free(test_buf, 0x1000);
+ 
+     status = STATUS_SUCCESS;
+diff --git a/Sandboxie/core/dll/file_init.c b/Sandboxie/core/dll/file_init.c
+index 4f0bf45c..2ef2e859 100644
+--- a/Sandboxie/core/dll/file_init.c
++++ b/Sandboxie/core/dll/file_init.c
+@@ -547,6 +547,31 @@ _FX BOOLEAN File_InitDrives(ULONG DriveMask)
+ 
+         RtlInitUnicodeString(&objname, path);
+ 
++        //
++        // fork: a disc drive of this box.  its link is in the box device
++        // map, which \?? lookups do not reach when the driver runs the
++        // thread with the box token, so the device comes from the driver
++        //
++
++        File_DiscDrives &= ~(1 << drive);
++        status = STATUS_OBJECT_NAME_NOT_FOUND;
++        {
++            WCHAR *disc_path = Dll_AllocTemp(64 * sizeof(WCHAR));
++            if (Disc_GetOwnDevice((WCHAR)(L'A' + drive), disc_path, 64)) {
++                Dll_Free(path);
++                path = disc_path;
++                objname.Length = (USHORT)(wcslen(path) * sizeof(WCHAR));
++                objname.MaximumLength = objname.Length + sizeof(WCHAR);
++                objname.Buffer = path;
++                handle = NULL;
++                HaveSymlinkTarget = TRUE;
++                File_DiscDrives |= (1 << drive);
++                status = STATUS_SUCCESS;
++            } else
++                Dll_Free(disc_path);
++        }
++
++        if (! HaveSymlinkTarget)
+         status = NtOpenSymbolicLinkObject(
+             &handle, SYMBOLIC_LINK_QUERY, &objattrs);
+ 
+diff --git a/Sandboxie/core/dll/file_link.c b/Sandboxie/core/dll/file_link.c
+index e2d13cae..ceb92bdd 100644
+--- a/Sandboxie/core/dll/file_link.c
++++ b/Sandboxie/core/dll/file_link.c
+@@ -73,6 +73,10 @@ static const FILE_DRIVE *File_GetDriveForUncPath(
+ 
+ static FILE_DRIVE *File_GetDriveForLetter(WCHAR drive_letter);
+ 
++static BOOLEAN File_InitDrives(ULONG DriveMask);
++
++static ULONG File_DiscDrives = 0;   // fork: letters whose drive entry is a disc of this box
++
+ static const FILE_DRIVE *File_GetDriveAndLinkForPath(
+     const WCHAR *Path, ULONG PathLen, const FILE_LINK **OutLink);
+ 
+@@ -254,10 +258,154 @@ _FX FILE_DRIVE *File_GetDriveForLetter(WCHAR drive_letter)
+     if (! drive)
+         LeaveCriticalSection(File_DrivesAndLinks_CritSec);
+ 
++    //
++    // fork: a disc drive SbieSvc added to the box's device map after this
++    // process built its drive table; refresh that one letter.  no time
++    // throttle: a letter looked up while missing must work as soon as it is
++    // mounted (the boxed Windows Installer service touches old install
++    // sources and then installs from a disc mounted a second later).  the
++    // driver call is cheap and only made for letters missing from the table
++    //
++    // (not when this thread already holds the drive lock: an outer caller may hold a drive entry
++    // that File_InitDrives would free)
++    //
++
++    if (! drive && drive_letter && Dll_BoxName
++            && File_DrivesAndLinks_CritSec->OwningThread != (HANDLE)(ULONG_PTR)GetCurrentThreadId()) {
++
++        ULONG index = (drive_letter >= L'a') ? drive_letter - L'a' : drive_letter - L'A';
++        if (index < 26 && Disc_IsOwnLetter((WCHAR)(L'A' + index))) {
++            File_InitDrives(1 << index);
++            EnterCriticalSection(File_DrivesAndLinks_CritSec);
++            drive = File_Drives[index];
++            if (! drive)
++                LeaveCriticalSection(File_DrivesAndLinks_CritSec);
++        }
++    }
++
++    //
++    // fork: a disc drive of this box that was swapped (Start.exe /disc-swap:)
++    // to another \Device\CdRomN, or unmounted; checked on every lookup of a
++    // disc letter, for the same reason
++    //
++
++    if (drive && drive->letter >= L'A' && drive->letter <= L'Z'
++            && (File_DiscDrives & (1 << (drive->letter - L'A')))
++            && File_DrivesAndLinks_CritSec->RecursionCount == 1) {     // only our own enter, see above
++
++        ULONG index = drive->letter - L'A';
++        WCHAR device[64];
++        BOOLEAN changed;
++
++        if (Disc_GetOwnDevice(drive->letter, device, 64))
++            changed = (wcslen(device) != drive->len
++                    || _wcsnicmp(device, drive->path, drive->len) != 0);
++        else
++            changed = TRUE;
++
++        if (changed) {
++            LeaveCriticalSection(File_DrivesAndLinks_CritSec);
++            File_InitDrives(1 << index);
++            EnterCriticalSection(File_DrivesAndLinks_CritSec);
++            drive = File_Drives[index];
++            if (! drive)
++                LeaveCriticalSection(File_DrivesAndLinks_CritSec);
++        }
++    }
++
+     return drive;
+ }
+ 
+ 
++//---------------------------------------------------------------------------
++// File_DiscRefreshDrives
++//---------------------------------------------------------------------------
++
++
++_FX void File_DiscRefreshDrives(ULONG DriveMask)
++{
++    File_InitDrives(DriveMask);
++}
++
++
++//---------------------------------------------------------------------------
++// File_DiscTranslateImage
++//---------------------------------------------------------------------------
++
++
++_FX WCHAR *File_DiscTranslateImage(const WCHAR *name, ULONG name_len)
++{
++    //
++    // fork: \??\X:\... on a disc drive of this box -> \Device\CdRomN\...
++    // (Dll_Free the result).  the kernel opens a new process image itself,
++    // and \?? does not reach the box device map in a box whose threads run
++    // with the box token
++    //
++
++    FILE_DRIVE *drive;
++    WCHAR *out = NULL;
++    WCHAR letter;
++
++    if (! name || name_len < 7 || wmemcmp(name, File_BQQB, 4) != 0
++            || name[5] != L':' || name[6] != L'\\')
++        return NULL;
++    letter = name[4];
++    if (letter >= L'a' && letter <= L'z')
++        letter -= L'a' - L'A';
++    if (letter < L'A' || letter > L'Z' || ! (File_DiscDrives & (1 << (letter - L'A'))))
++        return NULL;
++
++    drive = File_GetDriveForLetter(letter);
++    if (! drive)
++        return NULL;
++    out = Dll_Alloc((drive->len + name_len - 6 + 1) * sizeof(WCHAR));
++    wmemcpy(out, drive->path, drive->len);
++    wmemcpy(out + drive->len, name + 6, name_len - 6);
++    out[drive->len + name_len - 6] = L'\0';
++    LeaveCriticalSection(File_DrivesAndLinks_CritSec);
++    return out;
++}
++
++
++//---------------------------------------------------------------------------
++// File_DiscAdjustMatch
++//---------------------------------------------------------------------------
++
++
++_FX ULONG File_DiscAdjustMatch(const WCHAR *path, ULONG mp_flags)
++{
++    //
++    // fork: files on a disc drive of this box are readable, the drive device
++    // itself may be opened (disc checks); the driver enforces the same rule
++    //
++
++    WCHAR letter = 0;
++    BOOLEAN exact = FALSE;
++    ULONG i;
++
++    if (! path || _wcsnicmp(path, L"\\Device\\CdRom", 13) != 0)
++        return mp_flags;
++
++    EnterCriticalSection(File_DrivesAndLinks_CritSec);
++    for (i = 0; i < 26 && File_Drives; ++i) {
++        FILE_DRIVE *drive = File_Drives[i];
++        if (! (File_DiscDrives & (1 << i)))
++            continue;       // only this box's disc letters, not a host letter on the same device
++        if (drive && drive->len >= 13 && _wcsnicmp(path, drive->path, drive->len) == 0
++                && (path[drive->len] == L'\0' || path[drive->len] == L'\\')) {
++            letter = (WCHAR)(L'A' + i);
++            exact = (path[drive->len] == L'\0');
++            break;
++        }
++    }
++    LeaveCriticalSection(File_DrivesAndLinks_CritSec);
++
++    if (letter && Disc_IsOwnLetter(letter))
++        return exact ? PATH_OPEN_FLAG : PATH_READ_FLAG;
++    return mp_flags;
++}
++
++
+ //---------------------------------------------------------------------------
+ // File_GetGuidForPath
+ //---------------------------------------------------------------------------
+diff --git a/Sandboxie/core/dll/proc.c b/Sandboxie/core/dll/proc.c
+index d4e33a90..1f0c82ef 100644
+--- a/Sandboxie/core/dll/proc.c
++++ b/Sandboxie/core/dll/proc.c
+@@ -2594,6 +2594,25 @@ _FX NTSTATUS Proc_NtCreateUserProcess(
+         return STATUS_BAD_INITIAL_PC;
+     }
+ 
++    //
++    // fork: an image on a disc drive of this box goes to the kernel by its
++    // device path; the copied list keeps the caller's output pointers
++    //
++
++    PPS_ATTRIBUTE_LIST DiscAttributeList = NULL;
++    WCHAR *DiscImage = NULL;
++    if (ImageNameIndex != -1) {
++        DiscImage = File_DiscTranslateImage(
++            (WCHAR*)AttributeList->Attributes[ImageNameIndex].Value,
++            (ULONG)(AttributeList->Attributes[ImageNameIndex].Size / sizeof(WCHAR)));
++        if (DiscImage) {
++            DiscAttributeList = Dll_Alloc((ULONG)AttributeList->TotalLength);
++            memcpy(DiscAttributeList, AttributeList, AttributeList->TotalLength);
++            DiscAttributeList->Attributes[ImageNameIndex].Value = (ULONG_PTR)DiscImage;
++            DiscAttributeList->Attributes[ImageNameIndex].Size = wcslen(DiscImage) * sizeof(WCHAR);
++        }
++    }
++
+     status = __sys_NtCreateUserProcess(ProcessHandle,
+         ThreadHandle,
+         ProcessDesiredAccess,
+@@ -2604,7 +2623,12 @@ _FX NTSTATUS Proc_NtCreateUserProcess(
+         ThreadFlags,
+         ProcessParameters,
+         CreateInfo,
+-        AttributeList);
++        DiscAttributeList ? DiscAttributeList : AttributeList);
++
++    if (DiscAttributeList)
++        Dll_Free(DiscAttributeList);
++    if (DiscImage)
++        Dll_Free(DiscImage);
+ 
+     return status;
+ }
+diff --git a/Sandboxie/core/dll/sbieapi.c b/Sandboxie/core/dll/sbieapi.c
+index db02957a..65a898aa 100644
+--- a/Sandboxie/core/dll/sbieapi.c
++++ b/Sandboxie/core/dll/sbieapi.c
+@@ -1319,6 +1319,62 @@ _FX LONG SbieApi_OpenDeviceMap(
+ }
+ 
+ 
++//---------------------------------------------------------------------------
++// SbieApi_Disc
++//---------------------------------------------------------------------------
++
++
++_FX LONG SbieApi_Disc(
++    ULONG Op,
++    const WCHAR *BoxName,
++    ULONG SessionId,
++    ULONG LetterOrPid,
++    const WCHAR *Path,
++    ULONG *OutFlags)
++{
++    __declspec(align(8)) ULONG64 parms[API_NUM_ARGS];
++    API_DISC_ARGS *args = (API_DISC_ARGS *)parms;
++
++    memzero(parms, sizeof(parms));
++    args->func_code             = API_DISC;
++    args->op.val64              = Op;
++    args->session_id.val64      = SessionId;
++    args->letter_or_pid.val64   = LetterOrPid;
++    args->box_name.val64        = (ULONG64)(ULONG_PTR)BoxName;
++    args->path.val64            = (ULONG64)(ULONG_PTR)Path;
++    args->path_len.val64        = Path ? wcslen(Path) : 0;
++    args->out_flags.val64       = (ULONG64)(ULONG_PTR)OutFlags;
++
++    return SbieApi_Ioctl(parms);
++}
++
++
++//---------------------------------------------------------------------------
++// SbieApi_DiscQueryLetter
++//---------------------------------------------------------------------------
++
++
++_FX LONG SbieApi_DiscQueryLetter(
++    WCHAR Letter,
++    WCHAR *Device,                  // optional, receives \device\cdrom<n>
++    ULONG DeviceChars,
++    ULONG *OutFlags)
++{
++    __declspec(align(8)) ULONG64 parms[API_NUM_ARGS];
++    API_DISC_ARGS *args = (API_DISC_ARGS *)parms;
++
++    memzero(parms, sizeof(parms));
++    args->func_code             = API_DISC;
++    args->op.val64              = DISC_OP_QUERY_LETTER;
++    args->letter_or_pid.val64   = Letter;
++    args->path.val64            = (ULONG64)(ULONG_PTR)Device;
++    args->path_len.val64        = Device ? DeviceChars : 0;
++    args->out_flags.val64       = (ULONG64)(ULONG_PTR)OutFlags;
++
++    return SbieApi_Ioctl(parms);
++}
++
++
+ //---------------------------------------------------------------------------
+ // SbieApi_QuerySymbolicLink
+ //---------------------------------------------------------------------------
+diff --git a/Sandboxie/core/dll/sbieapi.h b/Sandboxie/core/dll/sbieapi.h
+index 1bd0d621..eadcc679 100644
+--- a/Sandboxie/core/dll/sbieapi.h
++++ b/Sandboxie/core/dll/sbieapi.h
+@@ -339,6 +339,21 @@ LONG SbieApi_QuerySymbolicLink(
+     WCHAR *NameBuf,
+     ULONG NameLen);
+ 
++SBIEAPI_EXPORT
++LONG SbieApi_Disc(       // fork: box-private disc mounts, see API_DISC_ARGS
++    ULONG Op,
++    const WCHAR *BoxName,
++    ULONG SessionId,
++    ULONG LetterOrPid,
++    const WCHAR *Path,
++    ULONG *OutFlags);
++
++LONG SbieApi_DiscQueryLetter(   // fork: the box's own disc letter and its device
++    WCHAR Letter,
++    WCHAR *Device,
++    ULONG DeviceChars,
++    ULONG *OutFlags);
++
+ //---------------------------------------------------------------------------
+ 
+ SBIEAPI_EXPORT
+diff --git a/Sandboxie/core/drv/SboxDrv.vcxproj b/Sandboxie/core/drv/SboxDrv.vcxproj
+index 346cc377..33625ce5 100644
+--- a/Sandboxie/core/drv/SboxDrv.vcxproj
++++ b/Sandboxie/core/drv/SboxDrv.vcxproj
+@@ -508,6 +508,7 @@
+     <ClCompile Include="driver.c" />
+     <ClCompile Include="dyn_data.c" />
+     <ClCompile Include="file.c" />
++    <ClCompile Include="disc.c" />
+     <ClCompile Include="file_ctrl.c">
+       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SbieRelease|Win32'">true</ExcludedFromBuild>
+       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='SbieDebug|Win32'">true</ExcludedFromBuild>
+diff --git a/Sandboxie/core/drv/SboxDrv.vcxproj.filters b/Sandboxie/core/drv/SboxDrv.vcxproj.filters
+index 4307f852..9c54c6e7 100644
+--- a/Sandboxie/core/drv/SboxDrv.vcxproj.filters
++++ b/Sandboxie/core/drv/SboxDrv.vcxproj.filters
+@@ -65,6 +65,9 @@
+     <ClCompile Include="file.c">
+       <Filter>file</Filter>
+     </ClCompile>
++    <ClCompile Include="disc.c">
++      <Filter>file</Filter>
++    </ClCompile>
+     <ClCompile Include="file_flt.c">
+       <Filter>file</Filter>
+     </ClCompile>
+diff --git a/Sandboxie/core/drv/api_defs.h b/Sandboxie/core/drv/api_defs.h
+index 6572e062..69344fb6 100644
+--- a/Sandboxie/core/drv/api_defs.h
++++ b/Sandboxie/core/drv/api_defs.h
+@@ -166,6 +166,7 @@ enum {
+     API_MONITOR_PUT_EX,
+     API_UPDATE_CONF,
+     API_VERIFY,
++    API_DISC,                       // fork: box-private disc mounts
+ 
+     API_LAST
+ };
+@@ -451,6 +452,28 @@ API_ARGS_FIELD(WCHAR *,path_str)
+ API_ARGS_CLOSE(API_SET_LOW_LABEL_ARGS)
+ 
+ 
++//
++// fork: box-private disc mounts (patches/disc-mount/README.md in the fork)
++// ops 1-4 are accepted only from SbieSvc, op 5 only from a sandboxed process about its own box
++//
++
++#define DISC_OP_REGISTER        1   // box_name, session_id, letter_or_pid = letter, path = \Device\CdRomN
++#define DISC_OP_UNREGISTER      2   // box_name, session_id, letter_or_pid = letter
++#define DISC_OP_DROP_BOX        3   // box_name, session_id
++#define DISC_OP_QUERY_PATH      4   // letter_or_pid = pid, path = NT path -> *out_flags = path match flags
++#define DISC_OP_QUERY_LETTER    5   // letter_or_pid = letter -> *out_flags = 1 if registered for the caller's box
++
++API_ARGS_BEGIN(API_DISC_ARGS)
++API_ARGS_FIELD(ULONG,op)
++API_ARGS_FIELD(ULONG,session_id)
++API_ARGS_FIELD(ULONG,letter_or_pid)
++API_ARGS_FIELD(WCHAR *,box_name)
++API_ARGS_FIELD(WCHAR *,path)
++API_ARGS_FIELD(ULONG,path_len)
++API_ARGS_FIELD(ULONG *,out_flags)
++API_ARGS_CLOSE(API_DISC_ARGS)
++
++
+ //API_ARGS_BEGIN(API_ALLOW_SPOOLER_PRINT_TO_FILE_ARGS)
+ //API_ARGS_FIELD(HANDLE,process_id)
+ //API_ARGS_CLOSE(API_ALLOW_SPOOLER_PRINT_TO_FILE_ARGS)
+diff --git a/Sandboxie/core/drv/disc.c b/Sandboxie/core/drv/disc.c
+new file mode 100644
+index 00000000..1f92d26d
+--- /dev/null
++++ b/Sandboxie/core/drv/disc.c
+@@ -0,0 +1,475 @@
++/*
++ * Copyright 2026 itrozne111 (fork patch: box-private disc mounts)
++ *
++ * This program is free software: you can redistribute it and/or modify
++ *   it under the terms of the GNU General Public License as published by
++ *   the Free Software Foundation, either version 3 of the License, or
++ *   (at your option) any later version.
++ *
++ *   This program is distributed in the hope that it will be useful,
++ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *   GNU General Public License for more details.
++ *
++ *   You should have received a copy of the GNU General Public License
++ *   along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++//---------------------------------------------------------------------------
++// Disc devices of a box
++//---------------------------------------------------------------------------
++
++
++#include "disc.h"
++#include "driver.h"
++#include "api.h"
++#include "box.h"
++#include "util.h"
++
++
++//---------------------------------------------------------------------------
++// Defines
++//---------------------------------------------------------------------------
++
++
++#define DISC_DEVICE_COUNT   64          // \Device\CdRom<n>, lower case
++#define DISC_PATH_MAX       1024        // NT path passed to DISC_OP_QUERY_PATH
++
++
++//---------------------------------------------------------------------------
++// Structures and Types
++//---------------------------------------------------------------------------
++
++
++typedef struct _DISC_ENTRY {
++
++    LIST_ELEM list_elem;
++    WCHAR box_name[BOXNAME_COUNT];
++    ULONG session_id;
++    WCHAR letter;                       // upper case
++    WCHAR device[DISC_DEVICE_COUNT];    // lower case
++    ULONG device_len;
++
++} DISC_ENTRY;
++
++
++//---------------------------------------------------------------------------
++// Variables
++//---------------------------------------------------------------------------
++
++
++static LIST Disc_List;
++static PERESOURCE Disc_Lock = NULL;
++
++
++//---------------------------------------------------------------------------
++// Disc_Init
++//---------------------------------------------------------------------------
++
++
++_FX BOOLEAN Disc_Init(void)
++{
++    List_Init(&Disc_List);
++    if (! Mem_GetLockResource(&Disc_Lock, TRUE))
++        return FALSE;
++    return TRUE;
++}
++
++
++//---------------------------------------------------------------------------
++// Disc_Unload
++//---------------------------------------------------------------------------
++
++
++_FX void Disc_Unload(void)
++{
++    DISC_ENTRY *entry;
++
++    if (! Disc_Lock)
++        return;
++
++    while ((entry = List_Head(&Disc_List)) != NULL) {
++        List_Remove(&Disc_List, entry);
++        Mem_Free(entry, sizeof(DISC_ENTRY));
++    }
++
++    Mem_FreeLockResource(&Disc_Lock);
++}
++
++
++//---------------------------------------------------------------------------
++// Disc_Find (caller holds Disc_Lock)
++//---------------------------------------------------------------------------
++
++
++static DISC_ENTRY *Disc_Find(const WCHAR *box_name, ULONG session_id, WCHAR letter)
++{
++    DISC_ENTRY *entry = List_Head(&Disc_List);
++    while (entry) {
++        if (entry->session_id == session_id && entry->letter == letter
++                && _wcsicmp(entry->box_name, box_name) == 0)
++            return entry;
++        entry = List_Next(entry);
++    }
++    return NULL;
++}
++
++
++//---------------------------------------------------------------------------
++// Disc_IsOtherBoxDevice
++//---------------------------------------------------------------------------
++
++
++_FX BOOLEAN Disc_IsOtherBoxDevice(PROCESS *proc, const WCHAR *path, ULONG path_len)
++{
++    //
++    // the driver does not filter CD-ROM devices at all, so a disc device
++    // registered for another box or session (and not for this one) is
++    // closed here.  path is the full NT name, any case
++    //
++
++    DISC_ENTRY *entry;
++    BOOLEAN own = FALSE, other = FALSE;
++    KIRQL irql;
++
++    if (! proc || ! proc->box || ! path)
++        return FALSE;
++
++    KeRaiseIrql(APC_LEVEL, &irql);
++    ExAcquireResourceSharedLite(Disc_Lock, TRUE);
++
++    for (entry = List_Head(&Disc_List); entry; entry = List_Next(entry)) {
++        if (path_len < entry->device_len
++                || _wcsnicmp(path, entry->device, entry->device_len) != 0
++                || (path_len > entry->device_len && path[entry->device_len] != L'\\'))
++            continue;
++        if (entry->session_id == proc->box->session_id
++                && _wcsicmp(entry->box_name, proc->box->name) == 0)
++            own = TRUE;
++        else
++            other = TRUE;
++    }
++
++    ExReleaseResourceLite(Disc_Lock);
++    KeLowerIrql(irql);
++
++    return other && ! own;
++}
++
++
++//---------------------------------------------------------------------------
++// Disc_AdjustMatch
++//---------------------------------------------------------------------------
++
++
++_FX ULONG Disc_AdjustMatch(PROCESS *proc, const WCHAR *path_lwr, ULONG path_len, ULONG mp_flags)
++{
++    DISC_ENTRY *entry;
++    KIRQL irql;
++
++    if (! proc || ! proc->box || path_len < 12 || _wcsnicmp(path_lwr, L"\\device\\cdrom", 13) != 0)
++        return mp_flags;
++
++    KeRaiseIrql(APC_LEVEL, &irql);
++    ExAcquireResourceSharedLite(Disc_Lock, TRUE);
++
++    entry = List_Head(&Disc_List);
++    while (entry) {
++        if (entry->session_id == proc->box->session_id
++                && _wcsicmp(entry->box_name, proc->box->name) == 0
++                && path_len >= entry->device_len
++                && wmemcmp(path_lwr, entry->device, entry->device_len) == 0) {
++
++            if (path_len == entry->device_len) {
++                // the device itself: raw opens for disc checks, including
++                // SCSI pass-through; the image is attached read-only
++                mp_flags = TRUE_PATH_OPEN_FLAG | COPY_PATH_OPEN_FLAG;
++                break;
++            }
++            if (path_lwr[entry->device_len] == L'\\') {
++                // files on the disc: read-only
++                mp_flags = TRUE_PATH_READ_FLAG | COPY_PATH_READ_FLAG;
++                break;
++            }
++        }
++        entry = List_Next(entry);
++    }
++
++    ExReleaseResourceLite(Disc_Lock);
++    KeLowerIrql(irql);
++
++    return mp_flags;
++}
++
++
++//---------------------------------------------------------------------------
++// Disc_DropBox
++//---------------------------------------------------------------------------
++
++
++_FX void Disc_DropBox(const WCHAR *box_name, ULONG session_id)
++{
++    DISC_ENTRY *entry, *next;
++    KIRQL irql;
++
++    if (! box_name)
++        return;
++
++    KeRaiseIrql(APC_LEVEL, &irql);
++    ExAcquireResourceExclusiveLite(Disc_Lock, TRUE);
++
++    entry = List_Head(&Disc_List);
++    while (entry) {
++        next = List_Next(entry);
++        if (entry->session_id == session_id && _wcsicmp(entry->box_name, box_name) == 0) {
++            List_Remove(&Disc_List, entry);
++            Mem_Free(entry, sizeof(DISC_ENTRY));
++        }
++        entry = next;
++    }
++
++    ExReleaseResourceLite(Disc_Lock);
++    KeLowerIrql(irql);
++}
++
++
++//---------------------------------------------------------------------------
++// Disc_CaptureString
++//---------------------------------------------------------------------------
++
++
++static NTSTATUS Disc_CaptureString(const WCHAR *user, ULONG max_chars, WCHAR *out, ULONG *out_len)
++{
++    ULONG i;
++
++    if (! user)
++        return STATUS_INVALID_PARAMETER;
++
++    __try {
++        ProbeForRead((void *)user, sizeof(WCHAR), sizeof(WCHAR));
++        for (i = 0; i < max_chars; i++) {
++            ProbeForRead((void *)(user + i), sizeof(WCHAR), sizeof(WCHAR));
++            out[i] = user[i];
++            if (! out[i])
++                break;
++        }
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return GetExceptionCode();
++    }
++
++    if (i == 0 || i >= max_chars)
++        return STATUS_INVALID_PARAMETER;
++    if (out_len)
++        *out_len = i;
++    return STATUS_SUCCESS;
++}
++
++
++//---------------------------------------------------------------------------
++// Disc_WriteFlags
++//---------------------------------------------------------------------------
++
++
++static NTSTATUS Disc_WriteFlags(ULONG *user, ULONG flags)
++{
++    if (! user)
++        return STATUS_INVALID_PARAMETER;
++    __try {
++        ProbeForWrite(user, sizeof(ULONG), sizeof(ULONG));
++        *user = flags;
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return GetExceptionCode();
++    }
++    return STATUS_SUCCESS;
++}
++
++
++//---------------------------------------------------------------------------
++// Disc_Api
++//---------------------------------------------------------------------------
++
++
++_FX NTSTATUS Disc_Api(PROCESS *proc, ULONG64 *parms)
++{
++    API_DISC_ARGS *args = (API_DISC_ARGS *)parms;
++    ULONG op = args->op.val;
++    WCHAR box_name[BOXNAME_COUNT];
++    WCHAR letter;
++    NTSTATUS status;
++    KIRQL irql;
++
++    //
++    // op 5: a sandboxed process asks about a letter of its own box
++    //
++
++    if (op == DISC_OP_QUERY_LETTER) {
++
++        WCHAR device[DISC_DEVICE_COUNT];
++        ULONG device_len = 0;
++        BOOLEAN found = FALSE;
++        DISC_ENTRY *entry;
++
++        if (! proc || ! proc->box)
++            return STATUS_NOT_IMPLEMENTED;
++
++        letter = (WCHAR)args->letter_or_pid.val;
++        if (letter >= L'a' && letter <= L'z')
++            letter -= L'a' - L'A';
++
++        KeRaiseIrql(APC_LEVEL, &irql);
++        ExAcquireResourceSharedLite(Disc_Lock, TRUE);
++        entry = Disc_Find(proc->box->name, proc->box->session_id, letter);
++        if (entry) {
++            found = TRUE;
++            device_len = entry->device_len;
++            wmemcpy(device, entry->device, device_len);
++            device[device_len] = L'\0';
++        }
++        ExReleaseResourceLite(Disc_Lock);
++        KeLowerIrql(irql);
++
++        //
++        // given a buffer (path, path_len in characters), also the device:
++        // a box whose threads run with the box token resolves \?? in the
++        // logon session's DosDevices, never in the box device map, so
++        // SbieDll builds its drive entry from this
++        //
++
++        if (found && args->path.val) {
++            ULONG size = (device_len + 1) * sizeof(WCHAR);
++            if (args->path_len.val < device_len + 1)
++                return STATUS_BUFFER_TOO_SMALL;
++            __try {
++                ProbeForWrite(args->path.val, size, sizeof(WCHAR));
++                memcpy(args->path.val, device, size);
++            } __except (EXCEPTION_EXECUTE_HANDLER) {
++                return GetExceptionCode();
++            }
++        }
++
++        return Disc_WriteFlags(args->out_flags.val, found ? 1 : 0);
++    }
++
++    //
++    // ops 1-4 change or inspect mount state: SbieSvc only
++    //
++
++    if (proc)
++        return STATUS_NOT_IMPLEMENTED;
++    if (PsGetCurrentProcessId() != Api_ServiceProcessId)
++        return STATUS_ACCESS_DENIED;
++
++    if (op == DISC_OP_QUERY_PATH) {
++
++        WCHAR *path;
++        ULONG path_len;
++        PROCESS *target;
++        KIRQL irql2;
++        ULONG mp_flags = 0;
++
++        path = Mem_Alloc(Driver_Pool, DISC_PATH_MAX * sizeof(WCHAR));
++        if (! path)
++            return STATUS_INSUFFICIENT_RESOURCES;
++        status = Disc_CaptureString(args->path.val, DISC_PATH_MAX, path, &path_len);
++        if (NT_SUCCESS(status)) {
++
++            target = Process_Find((HANDLE)(ULONG_PTR)args->letter_or_pid.val, &irql);
++            if (! target || target->terminated)
++                status = STATUS_INVALID_CID;
++            else {
++                KeRaiseIrql(APC_LEVEL, &irql2);
++                ExAcquireResourceSharedLite(target->file_lock, TRUE);
++                mp_flags = Process_MatchPathEx(target, path, path_len, L'f',
++                    &target->normal_file_paths, &target->open_file_paths, &target->closed_file_paths,
++                    &target->read_file_paths, &target->write_file_paths, NULL);
++                ExReleaseResourceLite(target->file_lock);
++                KeLowerIrql(irql2);
++            }
++            ExReleaseResourceLite(Process_ListLock);
++            KeLowerIrql(irql);
++        }
++        Mem_Free(path, DISC_PATH_MAX * sizeof(WCHAR));
++        if (NT_SUCCESS(status))
++            status = Disc_WriteFlags(args->out_flags.val, mp_flags);
++        return status;
++    }
++
++    status = Disc_CaptureString(args->box_name.val, BOXNAME_COUNT, box_name, NULL);
++    if (! NT_SUCCESS(status))
++        return status;
++
++    if (op == DISC_OP_DROP_BOX) {
++        Disc_DropBox(box_name, args->session_id.val);
++        return STATUS_SUCCESS;
++    }
++
++    letter = (WCHAR)args->letter_or_pid.val;
++    if (letter >= L'a' && letter <= L'z')
++        letter -= L'a' - L'A';
++    if (letter < L'C' || letter > L'Z')
++        return STATUS_INVALID_PARAMETER;
++
++    if (op == DISC_OP_UNREGISTER) {
++
++        DISC_ENTRY *entry;
++
++        KeRaiseIrql(APC_LEVEL, &irql);
++        ExAcquireResourceExclusiveLite(Disc_Lock, TRUE);
++        entry = Disc_Find(box_name, args->session_id.val, letter);
++        if (entry) {
++            List_Remove(&Disc_List, entry);
++            Mem_Free(entry, sizeof(DISC_ENTRY));
++        }
++        ExReleaseResourceLite(Disc_Lock);
++        KeLowerIrql(irql);
++        return entry ? STATUS_SUCCESS : STATUS_NOT_FOUND;
++    }
++
++    if (op == DISC_OP_REGISTER) {
++
++        WCHAR device[DISC_DEVICE_COUNT];
++        ULONG device_len;
++        ULONG i;
++        DISC_ENTRY *entry;
++
++        status = Disc_CaptureString(args->path.val, DISC_DEVICE_COUNT, device, &device_len);
++        if (! NT_SUCCESS(status))
++            return status;
++        _wcslwr(device);
++        // only CD-ROM class devices: \device\cdrom<digits>
++        if (device_len < 14 || wcsncmp(device, L"\\device\\cdrom", 13) != 0)
++            return STATUS_INVALID_PARAMETER;
++        for (i = 13; i < device_len; i++) {
++            if (device[i] < L'0' || device[i] > L'9')
++                return STATUS_INVALID_PARAMETER;
++        }
++
++        KeRaiseIrql(APC_LEVEL, &irql);
++        ExAcquireResourceExclusiveLite(Disc_Lock, TRUE);
++
++        entry = Disc_Find(box_name, args->session_id.val, letter);
++        if (! entry) {
++            entry = Mem_Alloc(Driver_Pool, sizeof(DISC_ENTRY));
++            if (entry) {
++                memzero(entry, sizeof(DISC_ENTRY));
++                wcscpy(entry->box_name, box_name);
++                entry->session_id = args->session_id.val;
++                entry->letter = letter;
++                List_Insert_After(&Disc_List, NULL, entry);
++            }
++        }
++        if (entry) {
++            // registering an existing letter again replaces its device (disc swap)
++            wcscpy(entry->device, device);
++            entry->device_len = device_len;
++            status = STATUS_SUCCESS;
++        } else
++            status = STATUS_INSUFFICIENT_RESOURCES;
++
++        ExReleaseResourceLite(Disc_Lock);
++        KeLowerIrql(irql);
++        return status;
++    }
++
++    return STATUS_INVALID_PARAMETER;
++}
+diff --git a/Sandboxie/core/drv/disc.h b/Sandboxie/core/drv/disc.h
+new file mode 100644
+index 00000000..4252db34
+--- /dev/null
++++ b/Sandboxie/core/drv/disc.h
+@@ -0,0 +1,54 @@
++/*
++ * Copyright 2026 itrozne111 (fork patch: box-private disc mounts)
++ *
++ * This program is free software: you can redistribute it and/or modify
++ *   it under the terms of the GNU General Public License as published by
++ *   the Free Software Foundation, either version 3 of the License, or
++ *   (at your option) any later version.
++ *
++ *   This program is distributed in the hope that it will be useful,
++ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *   GNU General Public License for more details.
++ *
++ *   You should have received a copy of the GNU General Public License
++ *   along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++//---------------------------------------------------------------------------
++// Disc devices of a box
++//
++// SbieSvc attaches disc images without a drive letter and registers the
++// resulting \Device\CdRomN here, per box and session.  Processes of that box
++// may then read the device (and open it raw for disc checks); nothing else
++// changes.  The list is checked when a path is matched, so a grant never
++// outlives the mount.
++//---------------------------------------------------------------------------
++
++
++#ifndef _MY_DISC_H
++#define _MY_DISC_H
++
++
++#include "process.h"
++
++
++BOOLEAN Disc_Init(void);
++
++void Disc_Unload(void);
++
++// API_DISC handler (ops 1-4 only from SbieSvc, op 5 only from a sandboxed process)
++NTSTATUS Disc_Api(PROCESS *proc, ULONG64 *parms);
++
++// TRUE when letter is a registered disc drive of that box and session
++BOOLEAN Disc_IsOtherBoxDevice(PROCESS *proc, const WCHAR *path, ULONG path_len);
++
++// called at the end of Process_MatchPathEx for file paths: grants a registered
++// disc device to processes of its box (path_lwr is lower case)
++ULONG Disc_AdjustMatch(PROCESS *proc, const WCHAR *path_lwr, ULONG path_len, ULONG mp_flags);
++
++// forget every disc of a box (its last process is gone)
++void Disc_DropBox(const WCHAR *box_name, ULONG session_id);
++
++
++#endif // _MY_DISC_H
+diff --git a/Sandboxie/core/drv/file.c b/Sandboxie/core/drv/file.c
+index d6b5b7a4..6d256a8f 100644
+--- a/Sandboxie/core/drv/file.c
++++ b/Sandboxie/core/drv/file.c
+@@ -29,6 +29,7 @@
+ #include "session.h"
+ #include "syscall.h"
+ #include "wfp.h"
++#include "disc.h"
+ #include "common/pattern.h"
+ #include "common/my_version.h"
+ 
+@@ -220,6 +221,14 @@ _FX BOOLEAN File_Init(void)
+     Api_SetFunction(API_CHECK_INTERNET_ACCESS,  File_Api_CheckInternetAccess);
+     Api_SetFunction(API_GET_BLOCKED_DLL,        File_Api_GetBlockedDll);
+ 
++    //
++    // fork: box-private disc mounts
++    //
++
++    if (! Disc_Init())
++        return FALSE;
++    Api_SetFunction(API_DISC,                   Disc_Api);
++
+     return TRUE;
+ }
+ 
+@@ -253,6 +262,8 @@ _FX void File_Unload(void)
+ 
+     p_File_Unload_2();
+ 
++    Disc_Unload(); // fork: box-private disc mounts, once nothing filters through it any more
++
+     //
+     // unload reparse points
+     //
+@@ -1112,6 +1123,24 @@ _FX NTSTATUS File_Generic_MyParseProc(
+     ULONG MonitorPrefixLen;
+     WCHAR *MonitorSuffixPtr;
+ 
++    //
++    // fork: a disc device of another box (box-private disc mounts).  CD-ROM
++    // devices are skipped below, so nothing else keeps a box out of them
++    //
++
++    if (device_type == FILE_DEVICE_CD_ROM) {
++
++        status = Obj_GetParseName(
++            proc->pool, ParseObject, RemainingName, &Name, &NameLength);
++        if (NT_SUCCESS(status) && Name && Name != &Obj_Unnamed) {
++            BOOLEAN other = Disc_IsOtherBoxDevice(
++                proc, Name->Name.Buffer, Name->Name.Length / sizeof(WCHAR));
++            Mem_Free(Name, NameLength);
++            if (other)
++                return STATUS_ACCESS_DENIED;
++        }
++    }
++
+     //
+     // skip requests dealing with devices we don't care about
+     //
+diff --git a/Sandboxie/core/drv/key.c b/Sandboxie/core/drv/key.c
+index 6e22002e..4f336df1 100644
+--- a/Sandboxie/core/drv/key.c
++++ b/Sandboxie/core/drv/key.c
+@@ -34,6 +34,7 @@
+ #endif
+ #include "conf.h"
+ #include "common/my_version.h"
++#include "disc.h"
+ 
+ 
+ //---------------------------------------------------------------------------
+@@ -1302,6 +1303,9 @@ _FX void Key_UnmountHive(PROCESS *proc)
+         msg.session_id = proc->box->session_id;
+         wcscpy(msg.boxname, proc->box->name);
+ 
++        // fork: the box has no processes left, forget its disc drives
++        Disc_DropBox(proc->box->name, proc->box->session_id);
++
+         Api_SendServiceMessage(SVC_UNMOUNT_HIVE, sizeof(msg), &msg);
+     }
+ }
+diff --git a/Sandboxie/core/drv/process_util.c b/Sandboxie/core/drv/process_util.c
+index 339259a9..e257ac6a 100644
+--- a/Sandboxie/core/drv/process_util.c
++++ b/Sandboxie/core/drv/process_util.c
+@@ -28,6 +28,7 @@
+ #include "api.h"
+ #include "obj.h"
+ #include "common/pattern.h"
++#include "disc.h"
+ #include "common/my_version.h"
+ 
+ 
+@@ -1065,10 +1066,22 @@ _FX ULONG Process_MatchPathEx(
+ 
+     if (Pattern_MatchPathListEx(path_lwr, path_len, open_list, &level, &match_len, &flags, &wildc, patsrc)) {
+         mp_flags = TRUE_PATH_OPEN_FLAG;
++
++        //
++        // fork: a folder whose contents a more specific ReadFilePath makes read-only stays
++        // read-only itself (it can be listed, but not renamed, deleted or replaced)
++        //
++
++        if (path_code == L'f' && Pattern_ReadCoversFolder(path_lwr, path_len, read_list, level, match_len, flags))
++            mp_flags = TRUE_PATH_READ_FLAG | COPY_PATH_READ_FLAG;
+     }
+-    
++
+ 
+ finish:
++    // fork: a disc device registered for this box (box-private disc mounts)
++    if (path_code == L'f')
++        mp_flags = Disc_AdjustMatch(proc, path_lwr, path_len, mp_flags);
++
+     Mem_Free(path_lwr, path_lwr_len);
+ 
+     return mp_flags;
+diff --git a/Sandboxie/core/svc/DiscManager.cpp b/Sandboxie/core/svc/DiscManager.cpp
+new file mode 100644
+index 00000000..4a693c03
+--- /dev/null
++++ b/Sandboxie/core/svc/DiscManager.cpp
+@@ -0,0 +1,958 @@
++/*
++ * Copyright 2026 itrozne111 (fork patch: box-private disc mounts)
++ *
++ * This program is free software: you can redistribute it and/or modify
++ *   it under the terms of the GNU General Public License as published by
++ *   the Free Software Foundation, either version 3 of the License, or
++ *   (at your option) any later version.
++ *
++ *   This program is distributed in the hope that it will be useful,
++ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *   GNU General Public License for more details.
++ *
++ *   You should have received a copy of the GNU General Public License
++ *   along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++//---------------------------------------------------------------------------
++// Disc Manager
++//---------------------------------------------------------------------------
++
++// the project targets Windows XP headers; the VirtualDisk API and
++// GetFinalPathNameByHandleW need Windows 7 (built without the PCH for that)
++#undef WINVER
++#define WINVER 0x0601
++#undef _WIN32_WINNT
++#define _WIN32_WINNT 0x0601
++#undef NTDDI_VERSION
++#define NTDDI_VERSION 0x06010000
++
++#include "stdafx.h"
++
++#include "DiscManager.h"
++#include "DiscPolicy.h"
++#include "DiscWire.h"
++#include "core/drv/api_defs.h"
++#include "common/win32_ntddk.h"
++#include <initguid.h>   // VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT is a DEFINE_GUID
++#include <virtdisk.h>
++#include <algorithm>
++#include <iterator>
++
++
++//---------------------------------------------------------------------------
++// Defines
++//---------------------------------------------------------------------------
++
++
++#define DISC_LOG(session, fmt, ...) SbieApi_LogEx(session, 2201, L"Disc: " fmt, __VA_ARGS__)
++
++#define TRUE_PATH_MASK          0x30    // see core/drv/process.h
++#define TRUE_PATH_READ_FLAG     0x10
++
++
++//---------------------------------------------------------------------------
++// Variables
++//---------------------------------------------------------------------------
++
++
++DiscManager *DiscManager::m_instance = NULL;
++
++
++//---------------------------------------------------------------------------
++// Constructor
++//---------------------------------------------------------------------------
++
++
++DiscManager::DiscManager(PipeServer *pipeServer)
++{
++    InitializeCriticalSection(&m_lock);
++    pipeServer->Register(MSGID_DISC, this, Handler);
++    m_instance = this;
++}
++
++
++//---------------------------------------------------------------------------
++// Shutdown
++//---------------------------------------------------------------------------
++
++
++void DiscManager::Shutdown()
++{
++    if (! m_instance)
++        return;
++    DiscManager *pThis = m_instance;
++    EnterCriticalSection(&pThis->m_lock);
++    while (! pThis->m_boxes.empty())
++        pThis->RemoveBox(pThis->m_boxes.front());
++    LeaveCriticalSection(&pThis->m_lock);
++}
++
++
++//---------------------------------------------------------------------------
++// Handler
++//---------------------------------------------------------------------------
++
++
++MSG_HEADER *DiscManager::Handler(void *_this, MSG_HEADER *msg)
++{
++    DiscManager *pThis = (DiscManager *)_this;
++    MSG_HEADER *rpl;
++
++    EnterCriticalSection(&pThis->m_lock);
++    switch (msg->msgid) {
++        case MSGID_DISC_MOUNT:      rpl = pThis->MountHandler(msg);     break;
++        case MSGID_DISC_SWAP:       rpl = pThis->SwapHandler(msg);      break;
++        case MSGID_DISC_UNMOUNT:    rpl = pThis->UnmountHandler(msg);   break;
++        case MSGID_DISC_ATTACH_MAP: rpl = pThis->AttachMapHandler(msg); break;
++        default:                    rpl = NULL;                         break;
++    }
++    LeaveCriticalSection(&pThis->m_lock);
++    return rpl;
++}
++
++
++//---------------------------------------------------------------------------
++// GetCaller
++//
++// boxed requests take box and session from the caller; host requests (an
++// unboxed Start.exe) name them, and the session must be the caller's own
++//---------------------------------------------------------------------------
++
++
++bool DiscManager::GetCaller(bool boxed, const WCHAR *req_box, ULONG req_session, std::wstring &box, ULONG &session, ULONG &pid)
++{
++    WCHAR boxname[BOXNAME_COUNT] = { 0 };
++    ULONG caller_session = 0;
++
++    pid = PipeServer::GetCallerProcessId();
++    bool in_box = NT_SUCCESS(SbieApi_QueryProcess((HANDLE)(ULONG_PTR)pid, boxname, NULL, NULL, &caller_session));
++
++    if (boxed) {
++        if (! in_box)
++            return false;
++        box = boxname;
++        session = caller_session;
++    } else {
++        if (in_box || ! req_box || ! req_box[0] || wcsnlen(req_box, BOXNAME_COUNT) >= BOXNAME_COUNT)
++            return false;
++        if (req_session != PipeServer::GetCallerSessionId())
++            return false;
++        box = req_box;
++        session = req_session;
++    }
++
++    // the feature is off unless the box names at least one DiscImageRoot
++    WCHAR buf[MAX_PATH];
++    return NT_SUCCESS(SbieApi_QueryConfAsIs(box.c_str(), L"DiscImageRoot", 0, buf, sizeof(buf) - sizeof(WCHAR)));
++}
++
++
++//---------------------------------------------------------------------------
++// OpenImage
++//---------------------------------------------------------------------------
++
++
++// true when pid is a process of box/session; ask only while holding a handle to it, so the
++// pid cannot meanwhile belong to another process
++static bool IsBoxProcess(ULONG pid, const std::wstring &box, ULONG session)
++{
++    WCHAR boxname[BOXNAME_COUNT] = { 0 };
++    ULONG s = 0;
++    return NT_SUCCESS(SbieApi_QueryProcess((HANDLE)(ULONG_PTR)pid, boxname, NULL, NULL, &s))
++        && s == session && _wcsicmp(boxname, box.c_str()) == 0;
++}
++
++
++// processes of a box whose rules decide which images it may get, each opened before its box
++// is checked and held open while the driver is asked about it
++struct BOX_PROCS
++{
++    std::vector<ULONG> Pids;
++    std::vector<HANDLE> Handles;
++
++    ~BOX_PROCS() { for (HANDLE h : Handles) CloseHandle(h); }
++
++    void Add(ULONG pid, const std::wstring &box, ULONG session)
++    {
++        if (std::find(Pids.begin(), Pids.end(), pid) != Pids.end())
++            return;
++        HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++        if (! h)
++            return;
++        if (! IsBoxProcess(pid, box, session)) {
++            CloseHandle(h);
++            return;
++        }
++        Pids.push_back(pid);
++        Handles.push_back(h);
++    }
++
++    void AddAll(const std::wstring &box, ULONG session)
++    {
++        ULONG pids[512];
++        if (NT_SUCCESS(SbieApi_EnumProcessEx(box.c_str(), FALSE, session, pids, NULL)))
++            for (ULONG i = 1; i <= pids[0] && i < 512; i++)
++                Add(pids[i], box, session);
++    }
++};
++
++
++static ULONG ParentPid(HANDLE hProcess)
++{
++    PROCESS_BASIC_INFORMATION info;
++    if (! NT_SUCCESS(NtQueryInformationProcess(hProcess, ProcessBasicInformation, &info, sizeof(info), NULL)))
++        return 0;
++    return (ULONG)info.InheritedFromUniqueProcessId;
++}
++
++
++NTSTATUS DiscManager::OpenImage(const std::wstring &box, ULONG log_pid, const std::vector<ULONG> &rule_pids, const WCHAR *path, HANDLE &hFile, std::wstring &final_path)
++{
++    ULONG session = 0;
++    ProcessIdToSessionId(log_pid, &session);
++
++    // SbieSvc opens the image as SYSTEM: a local drive path only, checked before anything is
++    // opened (no shares, pipes or devices), and opened so that no server can impersonate us
++    std::wstring local = (wcsncmp(path, L"\\\\?\\", 4) == 0) ? std::wstring(path + 4) : std::wstring(path);
++    if (! Disc_IsLocalDosPath(path) || GetDriveTypeW(local.substr(0, 3).c_str()) == DRIVE_REMOTE) {
++        DISC_LOG(session, L"refused %S: not a local path", path);
++        hFile = NULL;
++        return STATUS_OBJECT_PATH_SYNTAX_BAD;
++    }
++
++    hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ /* no write or delete sharing while mounted */,
++                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
++    if (hFile == INVALID_HANDLE_VALUE) {
++        hFile = NULL;
++        return STATUS_OBJECT_NAME_NOT_FOUND;
++    }
++
++    NTSTATUS status = STATUS_ACCESS_DENIED;
++    std::vector<WCHAR> buf(32768);
++
++    do {
++        // the real path, from the handle: junctions and links cannot point elsewhere
++        DWORD n = GetFinalPathNameByHandleW(hFile, buf.data(), (DWORD)buf.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
++        if (! n || n >= buf.size()) {
++            DISC_LOG(session, L"refused %S: no final path (%d)", path, GetLastError());
++            break;
++        }
++        final_path = buf.data();
++        if (final_path.compare(0, 4, L"\\\\?\\") == 0)
++            final_path = final_path.substr(4);
++
++        // SbieApi_QueryConf returns paths expanded to NT form (\Device\HarddiskVolumeN\...),
++        // so the image is compared by its NT path too
++        n = GetFinalPathNameByHandleW(hFile, buf.data(), (DWORD)buf.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
++        if (! n || n >= buf.size()) {
++            DISC_LOG(session, L"refused %S: no NT path (%d)", final_path.c_str(), GetLastError());
++            break;
++        }
++        std::wstring nt_path = buf.data();
++
++        bool under_root = false;
++        WCHAR root[MAX_PATH];
++        std::wstring matched_root;
++        for (ULONG i = 0; ! under_root; i++) {
++            if (! NT_SUCCESS(SbieApi_QueryConf(box.c_str(), L"DiscImageRoot", i, root, sizeof(root) - sizeof(WCHAR))))
++                break;
++            under_root = Disc_PathUnderRoot(nt_path, root);
++            if (under_root)
++                matched_root = root;
++        }
++        if (! under_root) {
++            DISC_LOG(session, L"refused %S: not under a DiscImageRoot of box %S", final_path.c_str(), box.c_str());
++            break;
++        }
++
++        // no process of the box may be able to write the image, or rename or replace a folder
++        // between it and the game or title folder (a box that can rename one of them can put a
++        // folder with an image of its own in its place).  each process is asked with its own
++        // rules; one that exited meanwhile is skipped, but at least one must answer
++        std::vector<std::wstring> checks = Disc_DirsToCheck(nt_path, matched_root);
++        checks.insert(checks.begin(), nt_path);
++        bool rules_ok = true;
++        ULONG answered = 0;
++        for (ULONG rp : rule_pids) {
++            bool gone = false;
++            for (const std::wstring &p : checks) {
++                ULONG flags = 0;
++                NTSTATUS qs = SbieApi_Disc(DISC_OP_QUERY_PATH, NULL, 0, rp, p.c_str(), &flags);
++                if (qs == STATUS_INVALID_CID) {
++                    gone = true;
++                    break;
++                }
++                if (! NT_SUCCESS(qs) || (flags & TRUE_PATH_MASK) != TRUE_PATH_READ_FLAG) {
++                    DISC_LOG(session, L"refused %S: process %d of the box may change %S (%08X, flags %02X)", nt_path.c_str(), rp, p.c_str(), qs, flags);
++                    rules_ok = false;
++                    break;
++                }
++            }
++            if (! rules_ok)
++                break;
++            if (! gone)
++                ++answered;
++        }
++        if (rules_ok && ! rule_pids.empty() && ! answered) {
++            DISC_LOG(session, L"refused %S: no process of the box left to check its rules", nt_path.c_str());
++            rules_ok = false;
++        }
++        if (! rules_ok)
++            break;
++
++        // ISO 9660 or UDF
++        std::vector<BYTE> sectors(3 * 2048);
++        LARGE_INTEGER pos;
++        pos.QuadPart = 16 * 2048;
++        DWORD got = 0;
++        if (! SetFilePointerEx(hFile, pos, NULL, FILE_BEGIN)
++                || ! ReadFile(hFile, sectors.data(), (DWORD)sectors.size(), &got, NULL)
++                || ! Disc_IsIsoOrUdf(sectors.data(), got)) {
++            status = STATUS_INVALID_IMAGE_FORMAT;
++            break;
++        }
++
++        status = STATUS_SUCCESS;
++    } while (0);
++
++    if (! NT_SUCCESS(status)) {
++        CloseHandle(hFile);
++        hFile = NULL;
++    }
++    return status;
++}
++
++
++//---------------------------------------------------------------------------
++// Attach / Detach
++//---------------------------------------------------------------------------
++
++
++NTSTATUS DiscManager::Attach(DISC &disc)
++{
++    VIRTUAL_STORAGE_TYPE vst = { VIRTUAL_STORAGE_TYPE_DEVICE_ISO, VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT };
++    HANDLE h = NULL;
++
++    DWORD err = OpenVirtualDisk(&vst, disc.Image.c_str(), VIRTUAL_DISK_ACCESS_READ, OPEN_VIRTUAL_DISK_FLAG_NONE, NULL, &h);
++    if (err != ERROR_SUCCESS)
++        return STATUS_UNSUCCESSFUL;
++
++    // without ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME the disc detaches when the handle is closed
++    err = AttachVirtualDisk(h, NULL, (ATTACH_VIRTUAL_DISK_FLAG)(ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY | ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER), 0, NULL, NULL);
++    if (err != ERROR_SUCCESS) {
++        CloseHandle(h);
++        return STATUS_UNSUCCESSFUL;
++    }
++
++    WCHAR phys[MAX_PATH] = { 0 };
++    ULONG size = sizeof(phys);
++    err = GetVirtualDiskPhysicalPath(h, &size, phys);
++    // \\.\CDROM<n> -> \Device\CdRom<n>
++    const WCHAR *digits = (err == ERROR_SUCCESS && _wcsnicmp(phys, L"\\\\.\\CDROM", 9) == 0) ? phys + 9 : NULL;
++    if (! digits || ! *digits) {
++        CloseHandle(h);
++        return STATUS_UNSUCCESSFUL;
++    }
++    disc.Device = std::wstring(L"\\Device\\CdRom") + digits;
++    disc.hVirtualDisk = h;
++    return STATUS_SUCCESS;
++}
++
++
++void DiscManager::Detach(DISC &disc)
++{
++    if (disc.hVirtualDisk) {
++        CloseHandle(disc.hVirtualDisk);
++        disc.hVirtualDisk = NULL;
++    }
++    if (disc.hFile) {
++        CloseHandle(disc.hFile);
++        disc.hFile = NULL;
++    }
++}
++
++
++//---------------------------------------------------------------------------
++// Box maps
++//---------------------------------------------------------------------------
++
++
++DiscManager::BOXMAP *DiscManager::FindBox(const std::wstring &box, ULONG session)
++{
++    for (BOXMAP *map : m_boxes) {
++        if (map->SessionId == session && _wcsicmp(map->BoxName.c_str(), box.c_str()) == 0)
++            return map;
++    }
++    return NULL;
++}
++
++
++DiscManager::BOXMAP *DiscManager::GetBox(const std::wstring &box, ULONG session, ULONG pid_for_luid)
++{
++    BOXMAP *map = FindBox(box, session);
++    if (map)
++        return map;
++
++    //
++    // the session's own drive links (network drives etc.) live in the logon
++    // session's DosDevices directory; copy them into the box directory
++    //
++
++    std::vector<std::pair<std::wstring, std::wstring>> links;
++    // a process of a hardened box has an anonymous primary token: take the logon session
++    // from the original token the driver keeps ('ptok'), else from the process token
++    HANDLE hProcess = NULL;
++    HANDLE hToken = (HANDLE)SbieApi_QueryProcessInfo((HANDLE)(ULONG_PTR)pid_for_luid, 'ptok');
++    if (! hToken) {
++        hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid_for_luid);
++        if (hProcess && ! OpenProcessToken(hProcess, TOKEN_QUERY, &hToken))
++            hToken = NULL;
++    }
++    if (hToken) {
++        TOKEN_STATISTICS stats;
++        DWORD len = 0;
++        if (GetTokenInformation(hToken, TokenStatistics, &stats, sizeof(stats), &len)) {
++            WCHAR name[96];
++            swprintf(name, 96, L"\\Sessions\\0\\DosDevices\\%08x-%08x", stats.AuthenticationId.HighPart, stats.AuthenticationId.LowPart);
++            UNICODE_STRING uni;
++            OBJECT_ATTRIBUTES oa;
++            RtlInitUnicodeString(&uni, name);
++            InitializeObjectAttributes(&oa, &uni, OBJ_CASE_INSENSITIVE, NULL, NULL);
++            HANDLE hSessionDir;
++            if (NT_SUCCESS(NtOpenDirectoryObject(&hSessionDir, DIRECTORY_QUERY | DIRECTORY_TRAVERSE, &oa))) {
++                std::vector<BYTE> buf(16384);
++                ULONG context = 0, ret = 0;
++                while (NT_SUCCESS(NtQueryDirectoryObject(hSessionDir, buf.data(), (ULONG)buf.size(), TRUE, FALSE, &context, &ret))) {
++                    OBJECT_DIRECTORY_INFORMATION *info = (OBJECT_DIRECTORY_INFORMATION *)buf.data();
++                    std::wstring entry(info->Name.Buffer, info->Name.Length / sizeof(WCHAR));
++                    std::wstring type(info->TypeName.Buffer, info->TypeName.Length / sizeof(WCHAR));
++                    if (type != L"SymbolicLink")
++                        continue;
++                    UNICODE_STRING uni2;
++                    OBJECT_ATTRIBUTES oa2;
++                    RtlInitUnicodeString(&uni2, entry.c_str());
++                    InitializeObjectAttributes(&oa2, &uni2, OBJ_CASE_INSENSITIVE, hSessionDir, NULL);
++                    HANDLE hLink;
++                    if (NT_SUCCESS(NtOpenSymbolicLinkObject(&hLink, SYMBOLIC_LINK_QUERY, &oa2))) {
++                        WCHAR target[1024];
++                        UNICODE_STRING tuni = { 0, sizeof(target) - sizeof(WCHAR), target };
++                        if (NT_SUCCESS(NtQuerySymbolicLinkObject(hLink, &tuni, NULL)))
++                            links.push_back({ entry, std::wstring(tuni.Buffer, tuni.Length / sizeof(WCHAR)) });
++                        NtClose(hLink);
++                    }
++                }
++                NtClose(hSessionDir);
++            }
++        }
++    }
++    if (hToken)
++        CloseHandle(hToken);
++    if (hProcess)
++        CloseHandle(hProcess);
++
++    // unnamed: it exists only through our handle and the processes we give it to
++    OBJECT_ATTRIBUTES oa;
++    InitializeObjectAttributes(&oa, NULL, 0, NULL, NULL);
++    HANDLE hDir;
++    if (! NT_SUCCESS(NtCreateDirectoryObject(&hDir, DIRECTORY_ALL_ACCESS, &oa)))
++        return NULL;
++
++    map = new BOXMAP;
++    map->BoxName = box;
++    map->SessionId = session;
++    map->hDir = hDir;
++    map->SessionLinks = links;
++    m_boxes.push_back(map);
++    return map;
++}
++
++
++void DiscManager::RemoveBox(BOXMAP *map)
++{
++    while (! map->Discs.empty())
++        Unmount(map, map->Discs.begin());
++    for (auto &kv : map->Processes) {
++        // a callback that already fired is waiting for m_lock: it frees the watch itself
++        if (UnregisterWait(kv.second->hWait)) {
++            CloseHandle(kv.second->hProcess);
++            delete kv.second;
++        } else
++            m_orphans.insert(kv.second);
++    }
++    for (HANDLE h : map->hSessionLinks)
++        NtClose(h);
++    SbieApi_Disc(DISC_OP_DROP_BOX, map->BoxName.c_str(), map->SessionId, 0, NULL, NULL);
++    NtClose(map->hDir);
++    m_boxes.remove(map);
++    delete map;
++}
++
++
++DWORD DiscManager::UsedLetters(BOXMAP *map)
++{
++    DWORD used = GetLogicalDrives();   // global letters
++    for (auto &l : map->SessionLinks) {
++        if (l.first.size() == 2 && l.first[1] == L':') {
++            WCHAR c = (WCHAR)towupper(l.first[0]);
++            if (c >= L'A' && c <= L'Z')
++                used |= 1u << (c - L'A');
++        }
++    }
++    for (DISC &d : map->Discs)
++        used |= 1u << (d.Letter - L'A');
++    return used;
++}
++
++
++HANDLE DiscManager::CreateLink(BOXMAP *map, const std::wstring &name, const std::wstring &target)
++{
++    UNICODE_STRING uname, utarget;
++    OBJECT_ATTRIBUTES oa;
++    RtlInitUnicodeString(&uname, name.c_str());
++    RtlInitUnicodeString(&utarget, target.c_str());
++    InitializeObjectAttributes(&oa, &uname, OBJ_CASE_INSENSITIVE, map->hDir, NULL);
++    HANDLE h = NULL;
++    if (! NT_SUCCESS(NtCreateSymbolicLinkObject(&h, SYMBOLIC_LINK_ALL_ACCESS, &oa, &utarget)))
++        return NULL;
++    return h;
++}
++
++
++//
++// a device map computes its drive list from links created while it is in use
++// (measured: links created before the first process got the directory leave
++// the list empty), so the links are made again for the first process
++//
++
++void DiscManager::RecreateLinks(BOXMAP *map)
++{
++    for (HANDLE h : map->hSessionLinks)
++        NtClose(h);
++    map->hSessionLinks.clear();
++    for (auto &l : map->SessionLinks) {
++        HANDLE h = CreateLink(map, l.first, l.second);
++        if (h)
++            map->hSessionLinks.push_back(h);
++    }
++    for (DISC &d : map->Discs) {
++        if (d.hLink)
++            NtClose(d.hLink);
++        WCHAR name[3] = { d.Letter, L':', 0 };
++        d.hLink = CreateLink(map, name, d.Device);
++    }
++}
++
++
++void DiscManager::AttachProcess(BOXMAP *map, ULONG pid)
++{
++    if (map->Processes.count(pid))
++        return;
++
++    HANDLE hProcess = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
++    if (! hProcess)
++        return;
++    // the pid came from an enumeration or a request; with the handle open it stays this process
++    if (! IsBoxProcess(pid, map->BoxName, map->SessionId)) {
++        CloseHandle(hProcess);
++        return;
++    }
++
++    PROCESS_DEVICEMAP_INFORMATION info;
++    info.Set.DirectoryHandle = map->hDir;
++    if (! NT_SUCCESS(NtSetInformationProcess(hProcess, ProcessDeviceMap, &info, sizeof(info.Set)))) {
++        CloseHandle(hProcess);
++        return;
++    }
++
++    bool first = map->Processes.empty();
++
++    WATCH *watch = new WATCH;
++    watch->pThis = this;
++    watch->BoxName = map->BoxName;
++    watch->SessionId = map->SessionId;
++    watch->Pid = pid;
++    watch->hProcess = hProcess;
++    watch->hWait = NULL;
++    if (! RegisterWaitForSingleObject(&watch->hWait, hProcess, ProcessExited, watch, INFINITE, WT_EXECUTEONLYONCE)) {
++        CloseHandle(hProcess);
++        delete watch;
++        return;
++    }
++    map->Processes[pid] = watch;
++
++    // a process started by a game holds the game's discs too (a launcher may start the game and exit)
++    ULONG parent = ParentPid(hProcess);
++    for (DISC &d : map->Discs) {
++        if (! d.Host && parent && d.Pids.count(parent))
++            d.Pids.insert(pid);
++    }
++
++    if (first)
++        RecreateLinks(map);
++}
++
++
++//
++// the last process holding a disc of trigger A exited: its children that have not asked for the
++// map yet (they start before SbieDll runs) take the disc over
++//
++
++void DiscManager::AdoptChildren(BOXMAP *map, DISC &disc, ULONG parent)
++{
++    ULONG pids[512];
++    if (! NT_SUCCESS(SbieApi_EnumProcessEx(map->BoxName.c_str(), FALSE, map->SessionId, pids, NULL)))
++        return;
++    for (ULONG i = 1; i <= pids[0] && i < 512; i++) {
++        if (pids[i] == parent)
++            continue;
++        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pids[i]);
++        if (! h)
++            continue;
++        bool child = ParentPid(h) == parent && IsBoxProcess(pids[i], map->BoxName, map->SessionId);
++        CloseHandle(h);
++        if (! child)
++            continue;
++        AttachProcess(map, pids[i]);
++        if (map->Processes.count(pids[i]))
++            disc.Pids.insert(pids[i]);
++    }
++}
++
++
++void DiscManager::AttachAllProcesses(BOXMAP *map)
++{
++    ULONG pids[512];
++    if (! NT_SUCCESS(SbieApi_EnumProcessEx(map->BoxName.c_str(), FALSE, map->SessionId, pids, NULL)))
++        return;
++    for (ULONG i = 1; i <= pids[0] && i < 512; i++)
++        AttachProcess(map, pids[i]);
++}
++
++
++void DiscManager::Unmount(BOXMAP *map, std::list<DISC>::iterator it)
++{
++    SbieApi_Disc(DISC_OP_UNREGISTER, map->BoxName.c_str(), map->SessionId, it->Letter, NULL, NULL);
++    if (it->hLink)
++        NtClose(it->hLink);
++    Detach(*it);
++    map->Discs.erase(it);
++}
++
++
++//---------------------------------------------------------------------------
++// Process exits
++//---------------------------------------------------------------------------
++
++
++VOID CALLBACK DiscManager::ProcessExited(PVOID param, BOOLEAN timedOut)
++{
++    WATCH *watch = (WATCH *)param;
++    watch->pThis->OnProcessExited(watch);
++}
++
++
++void DiscManager::OnProcessExited(WATCH *watch)
++{
++    EnterCriticalSection(&m_lock);
++
++    if (m_orphans.erase(watch)) {
++        CloseHandle(watch->hProcess);
++        delete watch;
++        LeaveCriticalSection(&m_lock);
++        return;
++    }
++
++    BOXMAP *map = FindBox(watch->BoxName, watch->SessionId);
++    if (map) {
++        map->Processes.erase(watch->Pid);
++        // trigger A discs go when the last process that asked for them is gone
++        for (auto it = map->Discs.begin(); it != map->Discs.end(); ) {
++            auto next = std::next(it);
++            if (! it->Host && it->Pids.erase(watch->Pid) && it->Pids.empty()) {
++                AdoptChildren(map, *it, watch->Pid);
++                if (it->Pids.empty())
++                    Unmount(map, it);
++            }
++            it = next;
++        }
++    }
++
++    UnregisterWait(watch->hWait);
++    CloseHandle(watch->hProcess);
++    delete watch;
++
++    LeaveCriticalSection(&m_lock);
++}
++
++
++//---------------------------------------------------------------------------
++// ReleaseBox
++//---------------------------------------------------------------------------
++
++
++void DiscManager::ReleaseBox(const WCHAR *boxname, ULONG session_id)
++{
++    EnterCriticalSection(&m_lock);
++    BOXMAP *map = FindBox(boxname, session_id);
++    if (map)
++        RemoveBox(map);
++    else
++        SbieApi_Disc(DISC_OP_DROP_BOX, boxname, session_id, 0, NULL, NULL);
++    LeaveCriticalSection(&m_lock);
++}
++
++
++//---------------------------------------------------------------------------
++// MountHandler
++//---------------------------------------------------------------------------
++
++
++MSG_HEADER *DiscManager::MountHandler(MSG_HEADER *msg)
++{
++    DISC_MOUNT_REQ *req = (DISC_MOUNT_REQ *)msg;
++    if (req->h.length < FIELD_OFFSET(DISC_MOUNT_REQ, data) || req->count == 0 || req->count > DISC_MAX_PER_REQUEST)
++        return SHORT_REPLY(STATUS_INVALID_PARAMETER);
++
++    bool host = (req->flags & DISC_FLAG_HOST_REQUEST) != 0;
++    std::wstring box;
++    ULONG session, pid;
++    if (! GetCaller(! host, req->boxname, req->session_id, box, session, pid))
++        return SHORT_REPLY(STATUS_ACCESS_DENIED);
++
++    // paths: NUL-terminated inside the request
++    std::vector<std::wstring> paths;
++    for (ULONG i = 0; i < req->count; i++) {
++        ULONG ofs = req->path_ofs[i];
++        if (ofs < FIELD_OFFSET(DISC_MOUNT_REQ, data) || ofs >= req->h.length || (ofs & 1))
++            return SHORT_REPLY(STATUS_INVALID_PARAMETER);
++        const WCHAR *p = (const WCHAR *)((UCHAR *)req + ofs);
++        size_t max = (req->h.length - ofs) / sizeof(WCHAR);
++        size_t len = wcsnlen(p, max);
++        if (len == 0 || len >= max)
++            return SHORT_REPLY(STATUS_INVALID_PARAMETER);
++        paths.push_back(std::wstring(p, len));
++    }
++
++    BOXMAP *map = GetBox(box, session, pid);
++    if (! map)
++        return SHORT_REPLY(STATUS_INSUFFICIENT_RESOURCES);
++
++    DISC_MOUNT_RPL *rpl = (DISC_MOUNT_RPL *)LONG_REPLY(sizeof(DISC_MOUNT_RPL));
++    if (! rpl)
++        return SHORT_REPLY(STATUS_INSUFFICIENT_RESOURCES);
++    rpl->count = 0;
++
++    // the box's rules decide which images it may get: checked against the boxed caller and every
++    // running process of the box (for a host request with none running, the host's explicit
++    // choice stands)
++    BOX_PROCS rules;
++    if (! host) {
++        rules.Add(pid, box, session);
++        if (rules.Pids.empty()) {
++            rpl->h.status = STATUS_ACCESS_DENIED;
++            return &rpl->h;
++        }
++    }
++    rules.AddAll(box, session);
++
++    WCHAR first = L'Q';
++    WCHAR buf[8];
++    if (NT_SUCCESS(SbieApi_QueryConfAsIs(box.c_str(), L"DiscFirstLetter", 0, buf, sizeof(buf) - sizeof(WCHAR))) && buf[0])
++        first = buf[0];
++
++    NTSTATUS status = STATUS_SUCCESS;
++    for (ULONG i = 0; i < paths.size() && NT_SUCCESS(status); i++) {
++
++        HANDLE hFile;
++        std::wstring final_path;
++        status = OpenImage(box, pid, rules.Pids, paths[i].c_str(), hFile, final_path);
++        if (! NT_SUCCESS(status)) {
++            DISC_LOG(session, L"refused %S (%08X)", paths[i].c_str(), status);
++            break;
++        }
++
++        // already mounted for this box: share it
++        auto existing = std::find_if(map->Discs.begin(), map->Discs.end(),
++            [&](const DISC &d) { return _wcsicmp(d.Image.c_str(), final_path.c_str()) == 0; });
++        if (existing != map->Discs.end()) {
++            CloseHandle(hFile);
++            if (! host)
++                existing->Pids.insert(pid);
++            // the driver drops a box's discs when its hive goes; ours may still be here
++            SbieApi_Disc(DISC_OP_REGISTER, box.c_str(), session, existing->Letter, existing->Device.c_str(), NULL);
++            rpl->letters[rpl->count++] = existing->Letter;
++            continue;
++        }
++
++        std::vector<WCHAR> requested(1, host ? req->letters[i] : 0);
++        std::vector<WCHAR> letter = Disc_AssignLetters(UsedLetters(map), first, 1, requested);
++        if (letter.empty()) {
++            CloseHandle(hFile);
++            status = STATUS_OBJECT_NAME_COLLISION;
++            break;
++        }
++
++        map->Discs.emplace_back();
++        DISC &disc = map->Discs.back();
++        disc.Image = final_path;
++        disc.hFile = hFile;
++        disc.Letter = letter[0];
++        disc.Host = host;
++        if (! host)
++            disc.Pids.insert(pid);
++
++        status = Attach(disc);
++        if (NT_SUCCESS(status))
++            status = SbieApi_Disc(DISC_OP_REGISTER, box.c_str(), session, disc.Letter, disc.Device.c_str(), NULL);
++        if (NT_SUCCESS(status)) {
++            WCHAR name[3] = { disc.Letter, L':', 0 };
++            disc.hLink = CreateLink(map, name, disc.Device);
++            if (! disc.hLink)
++                status = STATUS_UNSUCCESSFUL;
++        }
++        if (! NT_SUCCESS(status)) {
++            DISC_LOG(session, L"mount failed %S (%08X)", final_path.c_str(), status);
++            Unmount(map, std::prev(map->Discs.end()));
++            break;
++        }
++        rpl->letters[rpl->count++] = disc.Letter;
++    }
++
++    // every process of the box gets the map (the caller included)
++    if (! host)
++        AttachProcess(map, pid);
++    AttachAllProcesses(map);
++
++    rpl->h.status = status;
++    return &rpl->h;
++}
++
++
++//---------------------------------------------------------------------------
++// SwapHandler
++//---------------------------------------------------------------------------
++
++
++MSG_HEADER *DiscManager::SwapHandler(MSG_HEADER *msg)
++{
++    DISC_SWAP_REQ *req = (DISC_SWAP_REQ *)msg;
++    if (req->h.length < sizeof(DISC_SWAP_REQ))
++        return SHORT_REPLY(STATUS_INVALID_PARAMETER);
++    size_t max = (req->h.length - FIELD_OFFSET(DISC_SWAP_REQ, path)) / sizeof(WCHAR);
++    size_t len = wcsnlen(req->path, max);
++    if (len == 0 || len >= max)
++        return SHORT_REPLY(STATUS_INVALID_PARAMETER);
++
++    std::wstring box;
++    ULONG session, pid;
++    if (! GetCaller(false, req->boxname, req->session_id, box, session, pid))
++        return SHORT_REPLY(STATUS_ACCESS_DENIED);
++
++    BOXMAP *map = FindBox(box, session);
++    WCHAR letter = (WCHAR)towupper(req->letter);
++    auto it = map ? std::find_if(map->Discs.begin(), map->Discs.end(), [&](const DISC &d) { return d.Letter == letter; })
++                  : std::list<DISC>::iterator();
++    if (! map || it == map->Discs.end())
++        return SHORT_REPLY(STATUS_NOT_FOUND);
++
++    DISC disc;
++    std::wstring path(req->path, len);
++    BOX_PROCS rules;
++    rules.AddAll(box, session);
++    NTSTATUS status = OpenImage(box, pid, rules.Pids, path.c_str(), disc.hFile, disc.Image);
++    if (NT_SUCCESS(status))
++        status = Attach(disc);      // the old disc stays until the new one is in place
++    if (! NT_SUCCESS(status)) {
++        DISC_LOG(session, L"swap refused %S (%08X)", path.c_str(), status);
++        Detach(disc);
++        return SHORT_REPLY(status);
++    }
++
++    // move the letter to the new disc; if that fails, the old one goes back
++    WCHAR name[3] = { letter, L':', 0 };
++    if (it->hLink)
++        NtClose(it->hLink);
++    HANDLE hNewLink = CreateLink(map, name, disc.Device);
++    status = hNewLink ? SbieApi_Disc(DISC_OP_REGISTER, box.c_str(), session, letter, disc.Device.c_str(), NULL) // replaces the device
++                      : STATUS_UNSUCCESSFUL;
++    if (! NT_SUCCESS(status)) {
++        if (hNewLink)
++            NtClose(hNewLink);
++        it->hLink = CreateLink(map, name, it->Device);
++        DISC_LOG(session, L"swap failed %S (%08X), %S keeps its disc", path.c_str(), status, name);
++        Detach(disc);
++        return SHORT_REPLY(status);
++    }
++
++    // the old disc is ejected
++    it->hLink = hNewLink;
++    Detach(*it);
++    it->Image = disc.Image;
++    it->Device = disc.Device;
++    it->hFile = disc.hFile;
++    it->hVirtualDisk = disc.hVirtualDisk;
++
++    return SHORT_REPLY(STATUS_SUCCESS);
++}
++
++
++//---------------------------------------------------------------------------
++// UnmountHandler
++//---------------------------------------------------------------------------
++
++
++MSG_HEADER *DiscManager::UnmountHandler(MSG_HEADER *msg)
++{
++    DISC_UNMOUNT_REQ *req = (DISC_UNMOUNT_REQ *)msg;
++    if (req->h.length < sizeof(DISC_UNMOUNT_REQ))
++        return SHORT_REPLY(STATUS_INVALID_PARAMETER);
++
++    std::wstring box;
++    ULONG session, pid;
++    if (! GetCaller(false, req->boxname, req->session_id, box, session, pid))
++        return SHORT_REPLY(STATUS_ACCESS_DENIED);
++
++    // "all" with nothing mounted is not an error; a named letter that is not mounted is
++    WCHAR letter = (WCHAR)towupper(req->letter);
++    BOXMAP *map = FindBox(box, session);
++    if (! map)
++        return SHORT_REPLY(letter ? STATUS_NOT_FOUND : STATUS_SUCCESS);
++
++    bool found = false;
++    for (auto it = map->Discs.begin(); it != map->Discs.end(); ) {
++        auto next = std::next(it);
++        if (! letter || it->Letter == letter) {
++            Unmount(map, it);
++            found = true;
++        }
++        it = next;
++    }
++    return SHORT_REPLY((found || ! letter) ? STATUS_SUCCESS : STATUS_NOT_FOUND);
++}
++
++
++//---------------------------------------------------------------------------
++// AttachMapHandler
++//---------------------------------------------------------------------------
++
++
++MSG_HEADER *DiscManager::AttachMapHandler(MSG_HEADER *msg)
++{
++    std::wstring box;
++    ULONG session, pid;
++    if (! GetCaller(true, NULL, 0, box, session, pid))
++        return SHORT_REPLY(STATUS_ACCESS_DENIED);
++
++    BOXMAP *map = FindBox(box, session);
++    if (! map)
++        return SHORT_REPLY(STATUS_NOT_FOUND);
++
++    // the driver drops a box's discs when its hive goes; ours may still be here
++    for (DISC &d : map->Discs)
++        SbieApi_Disc(DISC_OP_REGISTER, box.c_str(), session, d.Letter, d.Device.c_str(), NULL);
++
++    AttachProcess(map, pid);
++    return SHORT_REPLY(map->Processes.count(pid) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL);
++}
+diff --git a/Sandboxie/core/svc/DiscManager.h b/Sandboxie/core/svc/DiscManager.h
+new file mode 100644
+index 00000000..772dee9a
+--- /dev/null
++++ b/Sandboxie/core/svc/DiscManager.h
+@@ -0,0 +1,120 @@
++/*
++ * Copyright 2026 itrozne111 (fork patch: box-private disc mounts)
++ *
++ * This program is free software: you can redistribute it and/or modify
++ *   it under the terms of the GNU General Public License as published by
++ *   the Free Software Foundation, either version 3 of the License, or
++ *   (at your option) any later version.
++ *
++ *   This program is distributed in the hope that it will be useful,
++ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *   GNU General Public License for more details.
++ *
++ *   You should have received a copy of the GNU General Public License
++ *   along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++//---------------------------------------------------------------------------
++// Disc Manager
++//
++// Attaches ISO/UDF images read-only without a drive letter, puts the CD
++// devices into a DosDevices directory of the box (a copy of the session's
++// drive links plus the disc letters) that is set as the device map of every
++// process of the box, and registers the devices with the driver.
++//---------------------------------------------------------------------------
++
++
++#ifndef _MY_DISCMANAGER_H
++#define _MY_DISCMANAGER_H
++
++
++#include "PipeServer.h"
++#include <list>
++#include <map>
++#include <set>
++#include <string>
++#include <vector>
++
++
++class DiscManager
++{
++public:
++
++    DiscManager(PipeServer *pipeServer);
++
++    static DiscManager *GetInstance() { return m_instance; }
++
++    static void Shutdown();
++
++    // the box has no processes left: take out its discs and drop its map
++    void ReleaseBox(const WCHAR *boxname, ULONG session_id);
++
++protected:
++
++    struct DISC
++    {
++        std::wstring Image;         // final DOS path of the image
++        WCHAR Letter = 0;
++        std::wstring Device;        // \Device\CdRomN
++        HANDLE hFile = NULL;        // image, opened without write sharing
++        HANDLE hVirtualDisk = NULL; // attached while open
++        HANDLE hLink = NULL;        // <letter>: in the box directory
++        bool Host = false;          // mounted by Start.exe: stays until unmounted or the box empties
++        std::set<ULONG> Pids;       // trigger A: processes that asked for it
++    };
++
++    struct WATCH
++    {
++        DiscManager *pThis;
++        std::wstring BoxName;
++        ULONG SessionId;
++        ULONG Pid;
++        HANDLE hProcess;
++        HANDLE hWait;
++    };
++
++    struct BOXMAP
++    {
++        std::wstring BoxName;
++        ULONG SessionId = 0;
++        HANDLE hDir = NULL;
++        std::vector<std::pair<std::wstring, std::wstring>> SessionLinks; // name -> target
++        std::vector<HANDLE> hSessionLinks;
++        std::list<DISC> Discs;
++        std::map<ULONG, WATCH *> Processes;  // processes that have the map
++    };
++
++    static MSG_HEADER *Handler(void *_this, MSG_HEADER *msg);
++    MSG_HEADER *MountHandler(MSG_HEADER *msg);
++    MSG_HEADER *SwapHandler(MSG_HEADER *msg);
++    MSG_HEADER *UnmountHandler(MSG_HEADER *msg);
++    MSG_HEADER *AttachMapHandler(MSG_HEADER *msg);
++
++    bool GetCaller(bool boxed, const WCHAR *req_box, ULONG req_session, std::wstring &box, ULONG &session, ULONG &pid);
++    NTSTATUS OpenImage(const std::wstring &box, ULONG log_pid, const std::vector<ULONG> &rule_pids, const WCHAR *path, HANDLE &hFile, std::wstring &final_path);
++    NTSTATUS Attach(DISC &disc);
++    void Detach(DISC &disc);
++
++    BOXMAP *FindBox(const std::wstring &box, ULONG session);
++    BOXMAP *GetBox(const std::wstring &box, ULONG session, ULONG pid_for_luid);
++    void RemoveBox(BOXMAP *map);
++    DWORD UsedLetters(BOXMAP *map);
++    HANDLE CreateLink(BOXMAP *map, const std::wstring &name, const std::wstring &target);
++    void RecreateLinks(BOXMAP *map);
++    void AttachProcess(BOXMAP *map, ULONG pid);
++    void AdoptChildren(BOXMAP *map, DISC &disc, ULONG parent);
++    void AttachAllProcesses(BOXMAP *map);
++    void Unmount(BOXMAP *map, std::list<DISC>::iterator it);
++    static VOID CALLBACK ProcessExited(PVOID param, BOOLEAN timedOut);
++    void OnProcessExited(WATCH *watch);
++
++    CRITICAL_SECTION m_lock;
++    std::list<BOXMAP *> m_boxes;
++    std::set<WATCH *> m_orphans;    // watches of removed boxes whose callback is already queued
++
++    static DiscManager *m_instance;
++};
++
++
++#endif /* _MY_DISCMANAGER_H */
+diff --git a/Sandboxie/core/svc/DiscPolicy.cpp b/Sandboxie/core/svc/DiscPolicy.cpp
+new file mode 100644
+index 00000000..c36c5ce4
+--- /dev/null
++++ b/Sandboxie/core/svc/DiscPolicy.cpp
+@@ -0,0 +1,170 @@
++/*
++ * Copyright 2026 itrozne111 (fork patch: box-private disc mounts)
++ *
++ * This program is free software: you can redistribute it and/or modify
++ *   it under the terms of the GNU General Public License as published by
++ *   the Free Software Foundation, either version 3 of the License, or
++ *   (at your option) any later version.
++ *
++ *   This program is distributed in the hope that it will be useful,
++ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *   GNU General Public License for more details.
++ *
++ *   You should have received a copy of the GNU General Public License
++ *   along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++//---------------------------------------------------------------------------
++// Disc Policy -- pure helpers of the Disc Manager
++//---------------------------------------------------------------------------
++
++
++#include "DiscPolicy.h"
++#include <algorithm>
++#include <wchar.h>
++
++
++static std::wstring Disc_StripLongPrefix(const std::wstring& path)
++{
++    if (path.compare(0, 4, L"\\\\?\\") == 0 || path.compare(0, 4, L"\\??\\") == 0)
++        return path.substr(4);
++    return path;
++}
++
++
++bool Disc_PathUnderRoot(const std::wstring& final_path, const std::wstring& root)
++{
++    std::wstring p = Disc_StripLongPrefix(final_path);
++    std::wstring r = Disc_StripLongPrefix(root);
++    while (!r.empty() && r.back() == L'\\')
++        r.pop_back();
++    if (r.empty() || p.size() <= r.size() + 1)
++        return false;
++    if (p[r.size()] != L'\\')
++        return false;
++    return _wcsnicmp(p.c_str(), r.c_str(), r.size()) == 0;
++}
++
++
++bool Disc_IsLocalDosPath(const std::wstring& path)
++{
++    std::wstring p = (path.compare(0, 4, L"\\\\?\\") == 0) ? path.substr(4) : path;
++    if (p.size() < 3 || p[1] != L':' || p[2] != L'\\')
++        return false;
++    WCHAR c = p[0];
++    return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
++}
++
++
++std::vector<std::wstring> Disc_DirsToCheck(const std::wstring& image_path, const std::wstring& root)
++{
++    std::vector<std::wstring> dirs;
++    if (!Disc_PathUnderRoot(image_path, root))
++        return dirs;
++    std::wstring p = Disc_StripLongPrefix(image_path);
++    std::wstring r = Disc_StripLongPrefix(root);
++    while (!r.empty() && r.back() == L'\\')
++        r.pop_back();
++    size_t cut = p.rfind(L'\\');
++    std::wstring dir = p.substr(0, cut);
++    while (dir.size() > r.size()) {
++        cut = dir.rfind(L'\\');
++        if (cut == std::wstring::npos || cut <= r.size())
++            break;      // dir is the root's direct child
++        dirs.push_back(dir);
++        dir.resize(cut);
++    }
++    return dirs;
++}
++
++
++bool Disc_IsIsoOrUdf(const BYTE* buf, size_t len)
++{
++    const size_t sector = 2048;
++    if (!buf || len < 3 * sector)
++        return false;
++    if (memcmp(buf + 1, "CD001", 5) == 0)
++        return true;
++    bool bea = false;
++    for (int i = 0; i < 3; i++) {
++        const BYTE* id = buf + i * sector + 1;
++        if (memcmp(id, "BEA01", 5) == 0)
++            bea = true;
++        else if (bea && (memcmp(id, "NSR02", 5) == 0 || memcmp(id, "NSR03", 5) == 0))
++            return true;
++    }
++    return false;
++}
++
++
++std::vector<WCHAR> Disc_AssignLetters(DWORD used_mask, WCHAR first, size_t count, const std::vector<WCHAR>& requested)
++{
++    std::vector<WCHAR> out(count, 0);
++    DWORD used = used_mask | 0x3; // never A or B
++
++    for (size_t i = 0; i < count && i < requested.size(); i++) {
++        WCHAR l = requested[i];
++        if (!l)
++            continue;
++        l = (WCHAR)towupper(l);
++        if (l < L'A' || l > L'Z' || (used & (1u << (l - L'A'))))
++            return {};
++        used |= 1u << (l - L'A');
++        out[i] = l;
++    }
++
++    first = (WCHAR)towupper(first);
++    if (first < L'C' || first > L'Z')
++        first = L'Q';
++    for (size_t i = 0; i < count; i++) {
++        if (out[i])
++            continue;
++        WCHAR found = 0;
++        for (int n = 0; n < 24 && !found; n++) {
++            WCHAR l = (WCHAR)(L'C' + ((first - L'C' + n) % 24));
++            if (!(used & (1u << (l - L'A'))))
++                found = l;
++        }
++        if (!found)
++            return {};
++        used |= 1u << (found - L'A');
++        out[i] = found;
++    }
++    return out;
++}
++
++
++std::vector<std::wstring> Disc_FindGameDiscs(const std::wstring& image_path, const std::vector<std::wstring>& game_roots)
++{
++    for (const std::wstring& root0 : game_roots) {
++        std::wstring root = Disc_StripLongPrefix(root0);
++        while (!root.empty() && root.back() == L'\\')
++            root.pop_back();
++        if (!Disc_PathUnderRoot(image_path, root))
++            continue;
++        std::wstring rest = Disc_StripLongPrefix(image_path).substr(root.size() + 1);
++        size_t slash = rest.find(L'\\');
++        if (slash == std::wstring::npos)
++            return {}; // a file directly in the root is not inside a game folder
++        std::wstring game = root + L"\\" + rest.substr(0, slash);
++
++        std::vector<std::wstring> found;
++        WIN32_FIND_DATAW fd;
++        HANDLE h = FindFirstFileW((game + L"\\_disc\\*.iso").c_str(), &fd);
++        if (h == INVALID_HANDLE_VALUE)
++            return {};
++        do {
++            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
++                found.push_back(fd.cFileName);
++        } while (FindNextFileW(h, &fd));
++        FindClose(h);
++        std::sort(found.begin(), found.end(), [](const std::wstring& a, const std::wstring& b) {
++            return _wcsicmp(a.c_str(), b.c_str()) < 0;
++        });
++        for (std::wstring& f : found)
++            f = game + L"\\_disc\\" + f;
++        return found;
++    }
++    return {};
++}
+diff --git a/Sandboxie/core/svc/DiscPolicy.h b/Sandboxie/core/svc/DiscPolicy.h
+new file mode 100644
+index 00000000..588bbd3c
+--- /dev/null
++++ b/Sandboxie/core/svc/DiscPolicy.h
+@@ -0,0 +1,60 @@
++/*
++ * Copyright 2026 itrozne111 (fork patch: box-private disc mounts)
++ *
++ * This program is free software: you can redistribute it and/or modify
++ *   it under the terms of the GNU General Public License as published by
++ *   the Free Software Foundation, either version 3 of the License, or
++ *   (at your option) any later version.
++ *
++ *   This program is distributed in the hope that it will be useful,
++ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *   GNU General Public License for more details.
++ *
++ *   You should have received a copy of the GNU General Public License
++ *   along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++//---------------------------------------------------------------------------
++// Disc Policy -- pure helpers of the Disc Manager (no SbieSvc or driver state)
++//---------------------------------------------------------------------------
++
++
++#ifndef _MY_DISCPOLICY_H
++#define _MY_DISCPOLICY_H
++
++
++#include <windows.h>
++#include <string>
++#include <vector>
++
++
++// true when final_path is strictly inside root (case-insensitive, component boundary;
++// a \\?\ prefix on either side is ignored)
++bool Disc_PathUnderRoot(const std::wstring& final_path, const std::wstring& root);
++
++// true for a local drive path "X:\..." (also "\\?\X:\..."); false for UNC shares, pipes,
++// device paths and drive-relative paths -- SbieSvc opens images as SYSTEM
++bool Disc_IsLocalDosPath(const std::wstring& path);
++
++// the folders between image_path and the direct child of root (the game or title folder),
++// innermost first; empty when the image is in that child or in the root, or not under root.
++// a box that could rename or replace one of them could swap the image
++std::vector<std::wstring> Disc_DirsToCheck(const std::wstring& image_path, const std::wstring& root);
++
++// true for an ISO 9660 primary descriptor ("CD001" at offset 1) or UDF volume recognition
++// descriptors (BEA01 followed by NSR02/NSR03) in the first three sectors of the buffer;
++// the buffer starts at sector 16 of the image (byte 32768) and must hold at least 3 sectors
++bool Disc_IsIsoOrUdf(const BYTE* sector16_and_on, size_t len);
++
++// letters for count discs: requested[i] != 0 is kept if free (else the result is empty),
++// the rest take the next free letters from first upward, then wrapping to C; never A or B;
++// empty result = cannot assign
++std::vector<WCHAR> Disc_AssignLetters(DWORD used_mask, WCHAR first, size_t count, const std::vector<WCHAR>& requested);
++
++// the game folder is the first path component below one of game_roots; returns
++// <game folder>\_disc\*.iso sorted by file name (case-insensitive), empty when none
++std::vector<std::wstring> Disc_FindGameDiscs(const std::wstring& image_path, const std::vector<std::wstring>& game_roots);
++
++
++#endif /* _MY_DISCPOLICY_H */
+diff --git a/Sandboxie/core/svc/DiscWire.h b/Sandboxie/core/svc/DiscWire.h
+new file mode 100644
+index 00000000..85014538
+--- /dev/null
++++ b/Sandboxie/core/svc/DiscWire.h
+@@ -0,0 +1,115 @@
++/*
++ * Copyright 2026 itrozne111 (fork patch: box-private disc mounts)
++ *
++ * This program is free software: you can redistribute it and/or modify
++ *   it under the terms of the GNU General Public License as published by
++ *   the Free Software Foundation, either version 3 of the License, or
++ *   (at your option) any later version.
++ *
++ *   This program is distributed in the hope that it will be useful,
++ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *   GNU General Public License for more details.
++ *
++ *   You should have received a copy of the GNU General Public License
++ *   along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++//---------------------------------------------------------------------------
++// Disc Manager -- using PipeServer
++// box-private disc mounts, see patches/disc-mount/README.md in the fork
++//---------------------------------------------------------------------------
++
++
++#ifndef _MY_DISCWIRE_H
++#define _MY_DISCWIRE_H
++
++
++#include "msgids.h"
++
++
++#define DISC_MAX_PER_REQUEST        8
++
++// set by an unboxed Start.exe: the request names the box and session;
++// for a boxed caller boxname/session_id are ignored and taken from the caller
++#define DISC_FLAG_HOST_REQUEST      0x00000001
++
++
++//---------------------------------------------------------------------------
++// Mount (trigger A from SbieDll, trigger B from Start.exe)
++//---------------------------------------------------------------------------
++
++
++struct tagDISC_MOUNT_REQ
++{
++    MSG_HEADER h;
++    WCHAR boxname[BOXNAME_COUNT];
++    ULONG session_id;
++    ULONG flags;
++    ULONG count;                                // number of images, <= DISC_MAX_PER_REQUEST
++    WCHAR letters[DISC_MAX_PER_REQUEST];        // 0 = assign the next free letter
++    ULONG path_ofs[DISC_MAX_PER_REQUEST];       // byte offset of each NUL-terminated DOS path from the start of the request
++    WCHAR data[1];
++};
++
++typedef struct tagDISC_MOUNT_REQ DISC_MOUNT_REQ;
++
++
++struct tagDISC_MOUNT_RPL
++{
++    MSG_HEADER h;
++    ULONG count;
++    WCHAR letters[DISC_MAX_PER_REQUEST];
++};
++
++typedef struct tagDISC_MOUNT_RPL DISC_MOUNT_RPL;
++
++
++//---------------------------------------------------------------------------
++// Swap the image behind a letter (host only)
++//---------------------------------------------------------------------------
++
++
++struct tagDISC_SWAP_REQ
++{
++    MSG_HEADER h;
++    WCHAR boxname[BOXNAME_COUNT];
++    ULONG session_id;
++    WCHAR letter;
++    WCHAR path[1];                              // NUL-terminated DOS path, up to the end of the request
++};
++
++typedef struct tagDISC_SWAP_REQ DISC_SWAP_REQ;
++
++
++//---------------------------------------------------------------------------
++// Unmount (host only); letter 0 = every disc of the box
++//---------------------------------------------------------------------------
++
++
++struct tagDISC_UNMOUNT_REQ
++{
++    MSG_HEADER h;
++    WCHAR boxname[BOXNAME_COUNT];
++    ULONG session_id;
++    WCHAR letter;
++};
++
++typedef struct tagDISC_UNMOUNT_REQ DISC_UNMOUNT_REQ;
++
++
++//---------------------------------------------------------------------------
++// Attach the box device map to the (boxed) caller; reply status only,
++// STATUS_NOT_FOUND when the box has no disc map
++//---------------------------------------------------------------------------
++
++
++struct tagDISC_ATTACH_MAP_REQ
++{
++    MSG_HEADER h;
++};
++
++typedef struct tagDISC_ATTACH_MAP_REQ DISC_ATTACH_MAP_REQ;
++
++
++#endif /* _MY_DISCWIRE_H */
+diff --git a/Sandboxie/core/svc/DriverAssist.cpp b/Sandboxie/core/svc/DriverAssist.cpp
+index 2218fd4b..2d9851cb 100644
+--- a/Sandboxie/core/svc/DriverAssist.cpp
++++ b/Sandboxie/core/svc/DriverAssist.cpp
+@@ -36,6 +36,7 @@
+ #include "core/drv/api_defs.h"
+ #include "sbieiniserver.h"
+ #include "MountManager.h"
++#include "DiscManager.h"
+ #include "GuiWire.h"
+ #include "GuiServer.h"
+ 
+@@ -841,6 +842,11 @@ void DriverAssist::UnmountHive(void *_msg)
+             MountManager::GetInstance()->ReleaseBoxRoot(root_path, false, msg->session_id);
+         }
+ 
++        // fork: take out the box's discs once the box is empty, also when its hive did not
++        // unload (the driver forgets them as soon as the hive's use count drops)
++        if (DiscManager::GetInstance())
++            DiscManager::GetInstance()->ReleaseBox(msg->boxname, msg->session_id);
++
+         if (rc != 0)
+             SbieApi_LogEx(msg->session_id, 2208, L"[%08X]", rc);
+ 
+diff --git a/Sandboxie/core/svc/SboxSvc.vcxproj b/Sandboxie/core/svc/SboxSvc.vcxproj
+index dfa6e077..675750d0 100644
+--- a/Sandboxie/core/svc/SboxSvc.vcxproj
++++ b/Sandboxie/core/svc/SboxSvc.vcxproj
+@@ -181,7 +181,7 @@
+       <BufferSecurityCheck>true</BufferSecurityCheck>
+     </ClCompile>
+     <Link>
+-      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib</AdditionalDependencies>
++      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib;VirtDisk.lib</AdditionalDependencies>
+       <IgnoreAllDefaultLibraries>
+       </IgnoreAllDefaultLibraries>
+       <CETCompat>true</CETCompat>
+@@ -200,7 +200,7 @@
+       <BufferSecurityCheck>true</BufferSecurityCheck>
+     </ClCompile>
+     <Link>
+-      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib</AdditionalDependencies>
++      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib;VirtDisk.lib</AdditionalDependencies>
+       <IgnoreAllDefaultLibraries>
+       </IgnoreAllDefaultLibraries>
+       <CETCompat>true</CETCompat>
+@@ -219,7 +219,7 @@
+       <CallingConvention />
+     </ClCompile>
+     <Link>
+-      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib;softintrin.lib</AdditionalDependencies>
++      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib;softintrin.lib;VirtDisk.lib</AdditionalDependencies>
+       <IgnoreAllDefaultLibraries>
+       </IgnoreAllDefaultLibraries>
+     </Link>
+@@ -238,7 +238,7 @@
+       <BufferSecurityCheck>true</BufferSecurityCheck>
+     </ClCompile>
+     <Link>
+-      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib</AdditionalDependencies>
++      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib;VirtDisk.lib</AdditionalDependencies>
+       <IgnoreAllDefaultLibraries>
+       </IgnoreAllDefaultLibraries>
+     </Link>
+@@ -255,7 +255,7 @@
+       <BufferSecurityCheck>true</BufferSecurityCheck>
+     </ClCompile>
+     <Link>
+-      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib</AdditionalDependencies>
++      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib;VirtDisk.lib</AdditionalDependencies>
+       <IgnoreAllDefaultLibraries>
+       </IgnoreAllDefaultLibraries>
+       <CETCompat>true</CETCompat>
+@@ -273,7 +273,7 @@
+       <BufferSecurityCheck>true</BufferSecurityCheck>
+     </ClCompile>
+     <Link>
+-      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib</AdditionalDependencies>
++      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib;VirtDisk.lib</AdditionalDependencies>
+       <IgnoreAllDefaultLibraries>
+       </IgnoreAllDefaultLibraries>
+       <CETCompat>true</CETCompat>
+@@ -291,7 +291,7 @@
+       <CallingConvention />
+     </ClCompile>
+     <Link>
+-      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib;softintrin.lib</AdditionalDependencies>
++      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib;softintrin.lib;VirtDisk.lib</AdditionalDependencies>
+       <IgnoreAllDefaultLibraries>
+       </IgnoreAllDefaultLibraries>
+     </Link>
+@@ -309,7 +309,7 @@
+       <BufferSecurityCheck>true</BufferSecurityCheck>
+     </ClCompile>
+     <Link>
+-      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib</AdditionalDependencies>
++      <AdditionalDependencies>SbieDll.lib;ntdll.lib;kernel32.lib;user32.lib;Advapi32.lib;psapi.lib;Ole32.lib;crypt32.lib;Secur32.lib;Userenv.lib;Gdi32.lib;Netapi32.lib;wtsapi32.lib;rpcrt4.lib;bcrypt.lib;VirtDisk.lib</AdditionalDependencies>
+       <IgnoreAllDefaultLibraries>
+       </IgnoreAllDefaultLibraries>
+     </Link>
+@@ -536,6 +536,12 @@
+     <ClCompile Include="main.cpp" />
+     <ClCompile Include="MountManager.cpp" />
+     <ClCompile Include="MountManagerHelpers.cpp" />
++    <ClCompile Include="DiscManager.cpp">
++      <PrecompiledHeader>NotUsing</PrecompiledHeader>
++    </ClCompile>
++    <ClCompile Include="DiscPolicy.cpp">
++      <PrecompiledHeader>NotUsing</PrecompiledHeader>
++    </ClCompile>
+     <ClCompile Include="namedpipeserver.cpp" />
+     <ClCompile Include="netapiserver.cpp" />
+     <ClCompile Include="pipeserver.cpp" />
+@@ -626,6 +632,9 @@
+     <ClInclude Include="misc.h" />
+     <ClInclude Include="MountManager.h" />
+     <ClInclude Include="MountManagerWire.h" />
++    <ClInclude Include="DiscManager.h" />
++    <ClInclude Include="DiscPolicy.h" />
++    <ClInclude Include="DiscWire.h" />
+     <ClInclude Include="msgids.h" />
+     <ClInclude Include="namedpipeserver.h" />
+     <ClInclude Include="namedpipewire.h" />
+diff --git a/Sandboxie/core/svc/SboxSvc.vcxproj.filters b/Sandboxie/core/svc/SboxSvc.vcxproj.filters
+index 069165fe..74c7fc69 100644
+--- a/Sandboxie/core/svc/SboxSvc.vcxproj.filters
++++ b/Sandboxie/core/svc/SboxSvc.vcxproj.filters
+@@ -87,6 +87,12 @@
+     <ClCompile Include="MountManagerHelpers.cpp">
+       <Filter>MountManager</Filter>
+     </ClCompile>
++    <ClCompile Include="DiscManager.cpp">
++      <Filter>DiscManager</Filter>
++    </ClCompile>
++    <ClCompile Include="DiscPolicy.cpp">
++      <Filter>DiscManager</Filter>
++    </ClCompile>
+     <ClCompile Include="..\..\common\rc4.c">
+       <Filter>common</Filter>
+     </ClCompile>
+@@ -174,6 +180,15 @@
+     <ClInclude Include="MountManager.h">
+       <Filter>MountManager</Filter>
+     </ClInclude>
++    <ClInclude Include="DiscManager.h">
++      <Filter>DiscManager</Filter>
++    </ClInclude>
++    <ClInclude Include="DiscPolicy.h">
++      <Filter>DiscManager</Filter>
++    </ClInclude>
++    <ClInclude Include="DiscWire.h">
++      <Filter>DiscManager</Filter>
++    </ClInclude>
+   </ItemGroup>
+   <ItemGroup>
+     <ResourceCompile Include="resource.rc" />
+@@ -200,5 +215,8 @@
+     <Filter Include="MountManager">
+       <UniqueIdentifier>{4c490d1f-52cb-4e6b-be53-6b120e0d271a}</UniqueIdentifier>
+     </Filter>
++    <Filter Include="DiscManager">
++      <UniqueIdentifier>{8d6b3f2e-6a1c-4c9e-9f4b-2d7e5a0c1b93}</UniqueIdentifier>
++    </Filter>
+   </ItemGroup>
+ </Project>
+\ No newline at end of file
+diff --git a/Sandboxie/core/svc/main.cpp b/Sandboxie/core/svc/main.cpp
+index 602609a5..831322f0 100644
+--- a/Sandboxie/core/svc/main.cpp
++++ b/Sandboxie/core/svc/main.cpp
+@@ -24,6 +24,7 @@
+ #include <Sddl.h>
+ #include <lmcons.h>
+ #include "MountManager.h"
++#include "DiscManager.h"
+ #include "DriverAssist.h"
+ #include "PipeServer.h"
+ #include "GuiServer.h"
+@@ -247,6 +248,7 @@ DWORD InitializePipe(void)
+     new NetApiServer(pipeServer);
+     new QueueServer(pipeServer);
+     new MountManager(pipeServer);
++    new DiscManager(pipeServer);    // fork: box-private disc mounts
+     new EpMapperServer(pipeServer);
+ 
+     if (! pipeServer->Start())
+@@ -301,6 +303,7 @@ DWORD WINAPI ServiceHandlerEx(
+         DriverAssist::Shutdown();
+ 
+         MountManager::Shutdown();
++        DiscManager::Shutdown();
+ 
+     } else if (dwControl != SERVICE_CONTROL_INTERROGATE)
+         return ERROR_CALL_NOT_IMPLEMENTED;
+diff --git a/Sandboxie/core/svc/msgids.h b/Sandboxie/core/svc/msgids.h
+index f2752c60..f3ea0b3a 100644
+--- a/Sandboxie/core/svc/msgids.h
++++ b/Sandboxie/core/svc/msgids.h
+@@ -151,6 +151,12 @@
+ #define MSGID_EPMAPPER                          0x1F00
+ #define MSGID_EPMAPPER_GET_PORT_NAME            0x1F01
+ 
++#define MSGID_DISC                              0x2000  // fork: box-private disc mounts
++#define MSGID_DISC_MOUNT                        0x2001
++#define MSGID_DISC_SWAP                         0x2002
++#define MSGID_DISC_UNMOUNT                      0x2003
++#define MSGID_DISC_ATTACH_MAP                   0x2004
++
+ //---------------------------------------------------------------------------
+ // Structures
+ //---------------------------------------------------------------------------

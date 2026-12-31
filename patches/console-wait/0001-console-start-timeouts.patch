@@ -1,0 +1,58 @@
+diff --git a/Sandboxie/core/dll/callsvc.c b/Sandboxie/core/dll/callsvc.c
+index aada30fa..56c4194c 100644
+--- a/Sandboxie/core/dll/callsvc.c
++++ b/Sandboxie/core/dll/callsvc.c
+@@ -708,7 +708,8 @@ _FX ULONG SbieDll_StartProxy(const WCHAR *QueueName)
+ 
+         if (NT_SUCCESS(status)) {
+ 
+-            if (WaitForSingleObject((HANDLE)(ULONG_PTR)req.event_handle, 10 * 1000) != 0)
++            // fork: longer than the 15 seconds StartSlave in core/svc allows the proxy
++            if (WaitForSingleObject((HANDLE)(ULONG_PTR)req.event_handle, 20 * 1000) != 0)
+                 status = STATUS_TIMEOUT;
+         }
+ 
+diff --git a/Sandboxie/core/dll/gui.c b/Sandboxie/core/dll/gui.c
+index 6a2eca72..4caed0cb 100644
+--- a/Sandboxie/core/dll/gui.c
++++ b/Sandboxie/core/dll/gui.c
+@@ -2814,7 +2814,9 @@ _FX void *Gui_CallProxyEx(
+             // scenarios where a window message is not expected
+             //
+ 
+-            if (WaitForSingleObject(event, TIMEOUT) != 0)
++            // fork: a console start may take the service up to 60 seconds
++            // (CreateConsoleSlave in core/svc/GuiServer.cpp), so wait longer than that
++            if (WaitForSingleObject(event, *(ULONG *)req == GUI_CREATE_CONSOLE ? 70 * 1000 : TIMEOUT) != 0)
+                 status = STATUS_TIMEOUT;
+         }
+ 
+diff --git a/Sandboxie/core/svc/GuiServer.cpp b/Sandboxie/core/svc/GuiServer.cpp
+index dd3862d3..fc8c0829 100644
+--- a/Sandboxie/core/svc/GuiServer.cpp
++++ b/Sandboxie/core/svc/GuiServer.cpp
+@@ -1756,10 +1756,21 @@ ULONG GuiServer::CreateConsoleSlave(SlaveArgs *args)
+     // wait for the console helper to start and create a console
+     // see also RunConsoleSlave below
+     //
++    // fork: on a fully loaded PC this can take long, so allow 60 seconds, but stop
++    // at once if the helper exits.  on failure end the helper, nothing else would.
++    // the client waits longer than this, see Gui_CallProxyEx in core/dll/gui.c
++    //
+ 
+-    status = WaitForSingleObject(hEvent, 20 * 1000);
+-    if (status != 0) {
+-        status = STATUS_TIMEOUT;
++    HANDLE ReadyHandles[2];
++    ReadyHandles[0] = hEvent;
++    ReadyHandles[1] = pi.hProcess;
++
++    status = WaitForMultipleObjects(2, ReadyHandles, FALSE, 60 * 1000);
++    if (status != WAIT_OBJECT_0) {
++        status = (status == WAIT_TIMEOUT) ? STATUS_TIMEOUT : STATUS_UNSUCCESSFUL;
++        TerminateProcess(pi.hProcess, 1);
++        CloseHandle(pi.hThread);
++        CloseHandle(pi.hProcess);
+         goto finish;
+     }
+ 

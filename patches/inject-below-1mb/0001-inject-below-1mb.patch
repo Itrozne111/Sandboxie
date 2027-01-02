@@ -1,0 +1,178 @@
+diff --git a/Sandboxie/core/dll/lowlevel_inject.c b/Sandboxie/core/dll/lowlevel_inject.c
+index a9f1047a..4048b3b8 100644
+--- a/Sandboxie/core/dll/lowlevel_inject.c
++++ b/Sandboxie/core/dll/lowlevel_inject.c
+@@ -86,7 +86,7 @@ typedef PVOID (*P_VirtualAlloc2)(
+ SBIEDLL_EXPORT  HANDLE SbieDll_InjectLow_SendHandle(HANDLE hProcess);
+ 
+ void *SbieDll_InjectLow_CopyCode(
+-	HANDLE hProcess, SIZE_T total_size, SIZE_T lowLevel_size, const void* lowLevel_ptr
++	HANDLE hProcess, SIZE_T total_size, SIZE_T lowLevel_size, const void* lowLevel_ptr, BOOLEAN below_1mb
+ #ifdef _M_ARM64
+ 	, BOOLEAN use_arm64ec
+ #endif
+@@ -97,12 +97,12 @@ BOOLEAN SbieDll_InjectLow_BuildTramp(
+ 	, BOOLEAN use_arm64ec
+ #endif
+ );
+-void *SbieDll_InjectLow_CopySyscalls(HANDLE hProcess, BOOLEAN is_wow64
++void *SbieDll_InjectLow_CopySyscalls(HANDLE hProcess, BOOLEAN is_wow64, BOOLEAN below_1mb
+ #ifdef _M_ARM64
+ 	, BOOLEAN use_arm64ec
+ #endif
+ );
+-void* InjectLow_AllocMemory(HANDLE hProcess, SIZE_T size, BOOLEAN executable
++void* InjectLow_AllocMemory(HANDLE hProcess, SIZE_T size, BOOLEAN executable, BOOLEAN below_1mb
+ #ifdef _M_ARM64
+ 	, BOOLEAN use_arm64ec
+ #endif
+@@ -917,7 +917,7 @@ _FX ULONG SbieDll_InjectLow(HANDLE hProcess, ULONG init_flags, BOOLEAN dup_drv_h
+ #endif
+ 		lowLevel_size = m_sbielow_len;
+ 		
+-	void *remote_addr = SbieDll_InjectLow_CopyCode(hProcess, lowLevel_size, m_sbielow_len, m_sbielow_ptr
++	void *remote_addr = SbieDll_InjectLow_CopyCode(hProcess, lowLevel_size, m_sbielow_len, m_sbielow_ptr, (BOOLEAN)lowdata.flags.bBelow1MB
+ #ifdef _M_ARM64
+ 		, (BOOLEAN)lowdata.flags.is_arm64ec
+ #endif
+@@ -963,7 +963,7 @@ _FX ULONG SbieDll_InjectLow(HANDLE hProcess, ULONG init_flags, BOOLEAN dup_drv_h
+ 		// when this is a 32 bit process running under WoW64, we need to inject also some 32 bit code
+ 		//
+ 
+-		void* remote_addr32 = SbieDll_InjectLow_CopyCode(hProcess, m_sbielow32_len, m_sbielow32_len, m_sbielow32_ptr
++		void* remote_addr32 = SbieDll_InjectLow_CopyCode(hProcess, m_sbielow32_len, m_sbielow32_len, m_sbielow32_ptr, (BOOLEAN)lowdata.flags.bBelow1MB
+ #ifdef _M_ARM64
+ 			, FALSE
+ #endif
+@@ -1070,7 +1070,7 @@ _FX ULONG SbieDll_InjectLow(HANDLE hProcess, ULONG init_flags, BOOLEAN dup_drv_h
+ 	// copy the syscall data buffer (m_syscall_data) to target process
+ 	//
+ 
+-	void* remote_syscall_data = SbieDll_InjectLow_CopySyscalls(hProcess, (BOOLEAN)lowdata.flags.is_wow64
++	void* remote_syscall_data = SbieDll_InjectLow_CopySyscalls(hProcess, (BOOLEAN)lowdata.flags.is_wow64, (BOOLEAN)lowdata.flags.bBelow1MB
+ #ifdef _M_ARM64
+ 		, (BOOLEAN)lowdata.flags.is_arm64ec
+ #endif
+@@ -1123,7 +1123,7 @@ finish:
+ //---------------------------------------------------------------------------
+ 
+ 
+-_FX void* InjectLow_AllocMemory(HANDLE hProcess, SIZE_T size, BOOLEAN executable
++_FX void* InjectLow_AllocMemory(HANDLE hProcess, SIZE_T size, BOOLEAN executable, BOOLEAN below_1mb
+ #ifdef _M_ARM64
+ 	, BOOLEAN use_arm64ec
+ #endif
+@@ -1153,6 +1153,28 @@ _FX void* InjectLow_AllocMemory(HANDLE hProcess, SIZE_T size, BOOLEAN executable
+ 	// NtAllocateVirtalMemory and specify ZeroBits = 8 (32 - 8 = 24)
+ 	//
+ 
++	//
++	// InjectBelow1MB: a program that maps another machine's memory at that machine's
++	// addresses (recompiled console games) needs the range from 1 MB up for itself.
++	// use a free one of the 15 slots below it, starting at any; else go on as usual
++	//
++
++	if (below_1mb) {
++
++		LARGE_INTEGER counter;
++		QueryPerformanceCounter(&counter);
++
++		for (ULONG i = 0; !remote_addr && i < 15; i++) {
++
++			remote_addr = (void*)(ULONG_PTR)(0x10000 * (1 + (counter.LowPart + i) % 15));
++			NTSTATUS status = NtAllocateVirtualMemory(hProcess, &remote_addr, 0, &region_size, MEM_COMMIT | MEM_RESERVE, executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
++			if (!NT_SUCCESS(status)) {
++				remote_addr = NULL;
++				region_size = size;
++			}
++		}
++	}
++
+ 	//for (int i = 8; !remote_addr && i > 2; i--) {
+ 	for (int i = 8; !remote_addr && i >= 0; i--) {
+ 		NTSTATUS status = NtAllocateVirtualMemory(hProcess, &remote_addr, i, &region_size, MEM_COMMIT | MEM_RESERVE, executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
+@@ -1219,13 +1241,13 @@ _FX HANDLE SbieDll_InjectLow_SendHandle(HANDLE hProcess)
+ //---------------------------------------------------------------------------
+ 
+ 
+-_FX void *SbieDll_InjectLow_CopyCode(HANDLE hProcess, SIZE_T total_size, SIZE_T lowLevel_size, const void* lowLevel_ptr
++_FX void *SbieDll_InjectLow_CopyCode(HANDLE hProcess, SIZE_T total_size, SIZE_T lowLevel_size, const void* lowLevel_ptr, BOOLEAN below_1mb
+ #ifdef _M_ARM64
+ 	, BOOLEAN use_arm64ec
+ #endif
+ ) {
+ 
+-	void* remote_addr = InjectLow_AllocMemory(hProcess, total_size, TRUE
++	void* remote_addr = InjectLow_AllocMemory(hProcess, total_size, TRUE, below_1mb
+ #ifdef _M_ARM64
+ 		, use_arm64ec
+ #endif
+@@ -1413,7 +1435,7 @@ _FX BOOLEAN SbieDll_InjectLow_BuildTramp(
+ //---------------------------------------------------------------------------
+ 
+ 
+-_FX void *SbieDll_InjectLow_CopySyscalls(HANDLE hProcess, BOOLEAN is_wow64
++_FX void *SbieDll_InjectLow_CopySyscalls(HANDLE hProcess, BOOLEAN is_wow64, BOOLEAN below_1mb
+ #ifdef _M_ARM64
+ 	, BOOLEAN use_arm64ec
+ #endif
+@@ -1428,7 +1450,7 @@ _FX void *SbieDll_InjectLow_CopySyscalls(HANDLE hProcess, BOOLEAN is_wow64
+ 		data = m_syscall_data;
+ 	SIZE_T region_size = *data;
+ 
+-	remote_addr = InjectLow_AllocMemory(hProcess, region_size , FALSE
++	remote_addr = InjectLow_AllocMemory(hProcess, region_size , FALSE, below_1mb
+ #ifdef _M_ARM64
+ 		, FALSE
+ #endif
+diff --git a/Sandboxie/core/low/lowdata.h b/Sandboxie/core/low/lowdata.h
+index 665402a9..01b76fc3 100644
+--- a/Sandboxie/core/low/lowdata.h
++++ b/Sandboxie/core/low/lowdata.h
+@@ -73,7 +73,8 @@ typedef union _SBIELOW_FLAGS {
+ 			bHostInject		: 1,
+ 			bNoSysHooks		: 1,
+ 			bNoConsole		: 1,
+-			reservd_3		: 5,
++			bBelow1MB		: 1,
++			reservd_3		: 4,
+ 
+ 			is_win10		: 1,
+ 			reservd_4		: 7;
+diff --git a/Sandboxie/core/svc/DriverAssistInject.cpp b/Sandboxie/core/svc/DriverAssistInject.cpp
+index 2e679a42..3a1f717a 100644
+--- a/Sandboxie/core/svc/DriverAssistInject.cpp
++++ b/Sandboxie/core/svc/DriverAssistInject.cpp
+@@ -128,6 +128,8 @@ void DriverAssist::InjectLow(void *_msg)
+     // NoSbieCons BEGIN
+     sbieLow.bNoConsole = CompartmentMode || SbieApi_QueryConfBool(boxname, L"NoSandboxieConsole", FALSE);
+     // NoSbieCons END
++    // only for a boxed program with exactly this name (no wildcard, group or bare y): every other one keeps the random address
++    sbieLow.bBelow1MB = !msg->bHostInject && SbieDll_CheckStringInList(msg->process_name, boxname, L"InjectBelow1MB");
+     //sbieLow.bIsFirst = IsFirst;
+ 
+ 	errlvl = SbieDll_InjectLow(hProcess, sbieLow.init_flags, TRUE);
+diff --git a/Sandboxie/install/SbieSettings.ini b/Sandboxie/install/SbieSettings.ini
+index f40ad311..e2d8f4de 100644
+--- a/Sandboxie/install/SbieSettings.ini
++++ b/Sandboxie/install/SbieSettings.ini
+@@ -2998,6 +2998,19 @@ Syntax=
+ Description= [INTERNAL] Determines where Sandboxie finds its main settings file (Sandboxie.ini),\nensuring it works correctly in all installation types.
+ 
+ 
++[InjectBelow1MB]
++AddedVersion=1.20.0
++RemovedVersion=
++ReAddedVersion=
++RenamedVersion=
++SupersededBy=
++Category=cj
++Context=
++Requirements=
++Syntax=[sn]=process
++Description=Places the code Sandboxie needs in a process below the first megabyte of its memory, for\na program that needs the range above it for itself, such as a recompiled console game. Takes\nexact program names, one per line, without wildcards or groups. At most 15 places are left to\nchoose from instead of up to 255, which makes the address easier to guess for an attack on a flaw\nof that program: do not name browsers or online games.
++
++
+ [InjectDll]
+ AddedVersion=
+ RemovedVersion=

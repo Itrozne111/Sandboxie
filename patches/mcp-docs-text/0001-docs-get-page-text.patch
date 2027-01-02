@@ -1,0 +1,13 @@
+diff --git a/SandboxiePlus/SandMan/Mcp/McpTools.cpp b/SandboxiePlus/SandMan/Mcp/McpTools.cpp
+index fff64cfa..a74c708b 100644
+--- a/SandboxiePlus/SandMan/Mcp/McpTools.cpp
++++ b/SandboxiePlus/SandMan/Mcp/McpTools.cpp
+@@ -711,6 +711,8 @@ static QJsonObject CallDocsGet(const QJsonObject& Arguments)
+ 	QJsonObject Data;
+ 	Data["path"] = Path;
+ 	Data["bytes"] = Page.toUtf8().size();
++	// fork: clients that show a model only structuredContent (Claude Code) would drop the page
++	Data["text"] = Page;
+ 	return MakeTextResult(Page, Data);
+ }
+ 
